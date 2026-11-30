@@ -352,6 +352,9 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	if settled.Loaders > 0 {
 		warnings = append(warnings, "a loading indicator (spinner, skeleton or progress bar) is still on screen")
 	}
+	if settled.Unlocked {
+		warnings = append(warnings, "page scrolls inside an element, not the document; expanded it to capture the full height (fixed headers and scroll effects may look different)")
+	}
 	if settled.Endless {
 		warnings = append(warnings, "page kept growing while scrolling (an endless feed?); captured what loaded in 5s")
 	}
@@ -491,7 +494,7 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 	if err != nil {
 		return settled, err
 	}
-	endless := false
+	endless, unlocked := false, false
 	if o.ExpectText != "" {
 		if _, err := eval[any](ctx, expectTextJS(o.ExpectText, budget())); err != nil {
 			return settled, err
@@ -508,6 +511,9 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 	}
 	switch o.Mode {
 	case "full_page":
+		if unlocked, err = eval[bool](ctx, unlockScrollJS); err != nil {
+			return settled, err
+		}
 		if endless, err = eval[bool](ctx, scrollJS); err != nil {
 			return settled, err
 		}
@@ -535,7 +541,7 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 			return settled, err
 		}
 	}
-	settled.Endless = endless
+	settled.Endless, settled.Unlocked = endless, unlocked
 	return settled, nil
 }
 
@@ -703,6 +709,7 @@ type settleResult struct {
 	Fetches    int  `json:"fetches"`
 	Loaders    int  `json:"loaders"`
 	Endless    bool `json:"-"`
+	Unlocked   bool `json:"-"`
 }
 
 type probeResult struct {

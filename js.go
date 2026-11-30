@@ -109,6 +109,37 @@ const changeTrackerJS = `(() => {
   };
 })()`
 
+// unlockScrollJS handles pages that lock html/body to the screen and scroll
+// inside one big element instead (Webflow and app-shell layouts): when the
+// document can't scroll but such an element can, it lets that element and its
+// ancestors grow to their content, so the document gets the page's full
+// height. It reports whether it changed anything.
+const unlockScrollJS = `(() => {
+  const d = document.documentElement, b = document.body;
+  if (!b || Math.max(b.scrollHeight, d.scrollHeight) > innerHeight + 1) return false;
+  let el = null;
+  for (const e of b.querySelectorAll('*')) {
+    if (e.scrollHeight <= e.clientHeight + 1 || !/auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < innerWidth / 2 || r.height < innerHeight / 2) continue;
+    if (!el || e.scrollHeight > el.scrollHeight) el = e;
+  }
+  if (!el) return false;
+  el.scrollTop = 0;
+  for (let e = el; e; e = e.parentElement) {
+    const pos = getComputedStyle(e).position;
+    e.style.setProperty('height', 'auto', 'important');
+    e.style.setProperty('max-height', 'none', 'important');
+    e.style.setProperty('overflow-y', 'visible', 'important');
+    // A fixed or absolute layer doesn't size the document; put it back in flow.
+    if (pos === 'fixed' || pos === 'absolute') {
+      e.style.setProperty('position', 'relative', 'important');
+      e.style.setProperty('inset', 'auto', 'important');
+    }
+  }
+  return true;
+})()`
+
 // scrollJS walks down the page one screen at a time so lazy content loads,
 // for at most 5s, then returns to the top. It reports whether the page was
 // still growing (an endless feed).

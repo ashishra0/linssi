@@ -253,6 +253,9 @@ func site() *httptest.Server {
 	mux.HandleFunc("/later", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<h1>Home</h1><script>setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<p>Report ready</p>') || (document.title = 'ready'), 900)</script>`)
 	})
+	mux.HandleFunc("/inner", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<style>html,body{margin:0;height:100%;overflow:hidden}.wrap{height:100vh;overflow-y:auto}</style><div class="wrap"><div style="height:3000px">long</div></div>`)
+	})
 	mux.HandleFunc("/oops", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<title>Page not found</title><h1>404</h1>`)
 	})
@@ -342,6 +345,15 @@ func TestBrowserAuthReadinessAndTiling(t *testing.T) {
 	blueAt := func(img image.Image, y int) bool { r, _, b, _ := img.At(10, y).RGBA(); return b > r }
 	if !blueAt(first, 230) || blueAt(first, 250) {
 		t.Fatal("100vh hero is not viewport height in a full-page capture")
+	}
+
+	// A page that scrolls inside an element, not the document, still captures in full.
+	shot, err = cam.Capture(ctx, srv.URL+"/inner", opts("full_page"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shot.CSSHeight != 3000 || !strings.Contains(strings.Join(shot.Page.Warnings, "\n"), "scrolls inside an element") {
+		t.Fatalf("inner scroller: height %d, warnings %q", shot.CSSHeight, shot.Page.Warnings)
 	}
 
 	if _, err := cam.Capture(ctx, srv.URL+"/", Options{Mask: []string{"["}, Viewport: o.Viewport, Mode: "viewport", Timeout: 5 * time.Second, Format: "png"}); err == nil || !strings.Contains(err.Error(), "invalid selector: [") {
