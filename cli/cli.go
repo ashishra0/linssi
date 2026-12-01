@@ -33,6 +33,7 @@ var Version = "dev"
 
 const shortUsage = `Usage: linssi [flags] URL...    capture pages ("-" reads URLs from stdin)
        linssi mcp [--connect PORT] serve the capture tool to agents
+       linssi login SITE           sign in once; captures of SITE use the session
        linssi browser              open Linssi's browser for logged-in captures
        linssi session export       save its logins to a file for --storage-state
 Run 'linssi -h' for all flags and examples.
@@ -43,6 +44,7 @@ const help = `linssi — the camera for agents
 Usage:
   linssi [flags] URL...        capture pages ("-" reads URLs from stdin)
   linssi mcp [--connect PORT]  serve the capture tool over MCP stdio
+  linssi login SITE            sign in to SITE in Linssi's browser; captures of SITE then use that session
   linssi browser [--port N]    open Linssi's browser (its own profile) for logged-in captures
   linssi browser --install     download Chrome for Testing for it, once (~150 MB)
   linssi browser --status      show whether it is running
@@ -241,6 +243,8 @@ func Main(ext Extension) {
 			err = runBrowser(os.Args[2:])
 		case cmd == "session":
 			err = runSession(os.Args[2:])
+		case cmd == "login":
+			err = runLogin(os.Args[2:])
 		case ext.Commands[cmd] != nil:
 			err = ext.Commands[cmd](os.Args[2:])
 		default:
@@ -351,9 +355,16 @@ func run(ctx context.Context, a *cliArgs) (int, error) {
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			var shot *linssi.Capture
-			err := t.err // a line that isn't a URL fails alone, not the batch
+			opts := opts
+			site, err := "", t.err // a line that isn't a URL fails alone, not the batch
+			if err == nil {
+				site, err = useSavedSession(t.url, &opts, a.connect)
+			}
 			if err == nil {
 				shot, err = cam.Capture(ctx, t.url, opts)
+			}
+			if err == nil {
+				markExpired(site, shot)
 			}
 			if err == nil {
 				err = WriteImages(t.path, shot.Images)
@@ -687,19 +698,34 @@ Quit it later:            linssi browser --stop
 		return nil
 	}
 
-	path := *chrome
+	path, err := startBrowser(*chrome, *port, *install)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Opened %s with the Linssi profile on port %d.\nProfile: %s\n%s", filepath.Base(path), *port, profile, next)
+	return nil
+}
+
+// startBrowser launches Linssi's browser (or chrome) with its own profile on
+// port, installing Chrome for Testing first when install is set.
+func startBrowser(chrome string, port int, install bool) (string, error) {
+	profile, err := browserProfile()
+	if err != nil {
+		return "", err
+	}
+	path := chrome
 	if path == "" {
 		path = linssi.DedicatedChrome()
 	}
-	if path == "" && *install {
+	if path == "" && install {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if path, err = linssi.InstallDedicatedChrome(ctx, os.Stdout); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if path == "" {
-		return usageErrorf(`Linssi's browser isn't installed.
+		return "", usageErrorf(`Linssi's browser isn't installed.
   linssi browser --install          download Chrome for Testing for Linssi (about 150 MB, once)
   linssi browser --chrome PATH      or use a browser you choose
 Linssi doesn't pick one of your browsers itself: a second copy of the browser you use every day looks just like it.`)
@@ -708,19 +734,20 @@ Linssi doesn't pick one of your browsers itself: a second copy of the browser yo
 		fmt.Printf("Using %s. This opens a separate copy with Linssi's own profile; it can look like your usual window.\n", filepath.Base(path))
 	}
 	if err := os.MkdirAll(profile, 0o700); err != nil {
-		return err
+		return "", err
 	}
-	cmd := exec.Command(path, fmt.Sprintf("--remote-debugging-port=%d", *port), "--user-data-dir="+profile,
+	cmd := exec.Command(path, fmt.Sprintf("--remote-debugging-port=%d", port), "--user-data-dir="+profile,
 		"--no-first-run", "--no-default-browser-check")
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting %s: %w", path, err)
+		return "", fmt.Errorf("starting %s: %w", path, err)
 	}
-	rec, _ := json.Marshal(launch{PID: cmd.Process.Pid, Port: *port})
+	// Reap it when it exits, or a caller that outlives it (linssi login) sees a zombie as alive.
+	go cmd.Wait()
+	rec, _ := json.Marshal(launch{PID: cmd.Process.Pid, Port: port})
 	if err := os.WriteFile(launchFile(profile), rec, 0o600); err != nil {
-		return err
+		return "", err
 	}
-	fmt.Printf("Opened %s with the Linssi profile on port %d.\nProfile: %s\n%s", filepath.Base(path), *port, profile, next)
-	return nil
+	return path, nil
 }
 
 // launch records the browser 'linssi browser' started, so later calls can
@@ -863,4 +890,145 @@ func storageState(cookies []*network.Cookie, domains []string) ([]byte, int) {
 	}
 	data, _ := json.MarshalIndent(state, "", "  ")
 	return data, len(state.Cookies)
+}
+
+// runLogin opens Linssi's browser on a site, waits for the person to sign in,
+// and saves the session where captures of that site find it.
+func runLogin(args []string) error {
+	fs := flag.NewFlagSet("linssi login", flag.ContinueOnError)
+	port := fs.Int("port", 9222, "DevTools port for Linssi's browser")
+	chrome := fs.String("chrome", os.Getenv("CHROME"), "use this browser binary instead of Linssi's Chrome for Testing (also $CHROME)")
+	var site string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		site, args = args[0], args[1:] // linssi login SITE [flags]
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if site == "" && fs.NArg() == 1 {
+		site = fs.Arg(0)
+	}
+	if site == "" || fs.NArg() > 1 {
+		return usageErrorf("usage: linssi login SITE [--port N] [--chrome PATH]")
+	}
+	u, err := linssi.NormalizeURL(site)
+	if err != nil {
+		return usageError{err}
+	}
+	parsed, _ := url.Parse(u)
+	host := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
+	profile, err := browserProfile()
+	if err != nil {
+		return err
+	}
+
+	addr := strconv.Itoa(*port)
+	cam, err := linssi.Attach(addr)
+	started := false
+	switch {
+	case err == nil && !launchedHere(profile, *port):
+		cam.Close()
+		return fmt.Errorf("port %d belongs to a browser that isn't Linssi's; leaving it alone. Use --port for another port", *port)
+	case err != nil:
+		if _, err := startBrowser(*chrome, *port, false); err != nil {
+			return err
+		}
+		started = true
+		for range 100 { // the browser takes a moment to open its port
+			if cam, err = linssi.Attach(addr); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	defer cam.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Printf("Sign in to %s in Linssi's browser. Linssi saves the session once you're in (Ctrl-C to cancel).\n", host)
+	if err := cam.WaitSignedIn(ctx, u, host); err != nil {
+		return err
+	}
+	cookies, err := cam.Cookies()
+	if err != nil {
+		return err
+	}
+	data, n := storageState(cookies, []string{host})
+	if n == 0 {
+		return fmt.Errorf("signed in, but %s set no cookies; Linssi can't save a session kept only in localStorage yet", host)
+	}
+	path, err := sessionPath(host)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("Saved your %s session (%d cookies) to %s.\nCaptures of %s now use it:  linssi %s\n", host, n, path, host, site)
+	if started {
+		cam.Close()
+		if err := quitLaunched(profile); err != nil {
+			return fmt.Errorf("session saved, but %w; quit it with linssi browser --stop", err)
+		}
+		os.Remove(launchFile(profile))
+	}
+	return nil
+}
+
+// sessionPath is where 'linssi login' saves the session for host.
+func sessionPath(host string) (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "linssi", "sessions", host+".json"), nil
+}
+
+// useSavedSession signs a capture of rawURL in with the session 'linssi
+// login' saved for its host or a parent domain, when nothing else signs it in
+// (no storage state, headers or connected browser). It returns that site.
+func useSavedSession(rawURL string, o *linssi.Options, connect string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || o.Storage != nil || len(o.Headers) > 0 || connect != "" {
+		return "", nil
+	}
+	for h := strings.ToLower(u.Hostname()); strings.Contains(h, ".") || h == "localhost"; {
+		path, err := sessionPath(h)
+		if err != nil {
+			return "", nil
+		}
+		if _, err := os.Stat(path); err == nil {
+			o.Storage, err = linssi.LoadStorageState(path)
+			return h, err
+		}
+		i := strings.IndexByte(h, '.')
+		if i < 0 {
+			break
+		}
+		h = h[i+1:]
+	}
+	return "", nil
+}
+
+// markExpired replaces the sign-in warnings of a capture that used the saved
+// session for site, since the fix is signing in again, not passing a session.
+func markExpired(site string, shot *linssi.Capture) {
+	if site == "" {
+		return
+	}
+	for i, w := range shot.Page.Warnings {
+		// Both sign-in warnings in capture.go end with this advice.
+		if strings.Contains(w, "pass storage_state or headers") {
+			shot.Page.Warnings[i] = fmt.Sprintf("session for %s expired; run linssi login %s", site, site)
+		}
+	}
 }

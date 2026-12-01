@@ -22,7 +22,7 @@ const defaultMaxPixels = 1_150_000
 
 const instructions = "Linssi is a camera for agents. Call capture for one page or element at a time. " +
 	"It returns the image inline (tall full pages come back as top-to-bottom tiles) and writes a file only when output is set. " +
-	"Read the warnings: a login redirect means pass storage_state or headers, or start the server with --connect."
+	"Read the warnings: a login redirect means pass storage_state or headers, start the server with --connect, or ask the user to run linssi login SITE once."
 
 // CaptureInput is the capture tool's argument schema.
 type CaptureInput struct {
@@ -176,7 +176,14 @@ func (p *Cameras) capture(ctx context.Context, in CaptureInput) (*mcp.CallToolRe
 	if err != nil {
 		return toolError(Report{Status: "error", URL: in.URL, Error: err.Error()}), nil, nil
 	}
+	site, err := useSavedSession(u, &o, p.connect)
+	if err != nil {
+		return toolError(ErrorReport(u, in.Output, o, err)), nil, nil
+	}
 	shot, err := p.Shoot(ctx, u, o)
+	if err == nil {
+		markExpired(site, shot)
+	}
 	if err != nil && ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ashishra0/linssi"
@@ -148,5 +149,61 @@ func TestStorageStateExport(t *testing.T) {
 	}
 	if _, n := storageState(cookies, nil); n != 3 {
 		t.Fatalf("no filter kept %d, want 3", n)
+	}
+}
+
+func TestSavedSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	save := func(host, sid string) {
+		path, _ := sessionPath(host)
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		data := fmt.Sprintf(`{"cookies":[{"name":"sid","value":%q,"domain":%q,"path":"/","expires":-1}],"origins":[]}`, sid, host)
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Found from a subdomain; skipped when something else signs the capture in.
+	save("example.com", "x")
+	var o linssi.Options
+	if site, err := useSavedSession("https://app.example.com/x", &o, ""); site != "example.com" || err != nil || o.Storage == nil {
+		t.Fatalf("lookup: %q %v", site, err)
+	}
+	o = linssi.Options{Headers: map[string]string{"Authorization": "x"}}
+	if site, _ := useSavedSession("https://example.com", &o, ""); site != "" {
+		t.Fatal("saved session used despite headers")
+	}
+	if site, _ := useSavedSession("https://example.com", &linssi.Options{}, "9222"); site != "" {
+		t.Fatal("saved session used despite --connect")
+	}
+
+	// A stale session says to sign in again; a fresh one captures signed in.
+	srv := site(t)
+	mux := srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("sid"); err == nil && c.Value == "fresh" {
+			fmt.Fprint(w, "<h1>Your cards</h1>")
+			return
+		}
+		fmt.Fprint(w, `<h1>Sign in</h1><form><input type="password"></form>`)
+	})
+	pool := &Cameras{slots: make(chan struct{}, 4)}
+	defer pool.close()
+	text := func() string {
+		res, _, err := pool.capture(context.Background(), CaptureInput{URL: srv.URL + "/app"})
+		if err != nil || res.IsError {
+			t.Fatalf("capture: %+v %v", res, err)
+		}
+		return res.Content[len(res.Content)-1].(*mcp.TextContent).Text
+	}
+	save("127.0.0.1", "stale")
+	if got := text(); !strings.Contains(got, "session for 127.0.0.1 expired; run linssi login 127.0.0.1") {
+		t.Fatalf("stale session: %s", got)
+	}
+	save("127.0.0.1", "fresh")
+	if got := text(); strings.Contains(got, "Warning") {
+		t.Fatalf("fresh session: %s", got)
 	}
 }

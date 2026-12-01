@@ -4,14 +4,17 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
@@ -265,4 +268,56 @@ func (c *Camera) Cookies() ([]*network.Cookie, error) {
 		return nil, err
 	}
 	return res.Cookies, nil
+}
+
+// WaitSignedIn opens rawURL in a new tab and waits, as someone signs in by
+// hand, until the tab shows site signed in: on site or a subdomain, not a
+// sign-in route, no sign-in wall, not blank. It holds for two checks in a row,
+// so a redirect mid-sign-in doesn't count. The tab closes when it returns.
+func (c *Camera) WaitSignedIn(ctx context.Context, rawURL, site string) error {
+	tab, closeTab := chromedp.NewContext(c.browserCtx)
+	defer closeTab()
+	if _, err := chromedp.Run(tab, chromedp.Navigate(rawURL)); err != nil {
+		return err
+	}
+	id := chromedp.FromContext(tab).Target.TargetID
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for good := 0; good < 2; {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+		p, err := eval[probeResult](tab, probeJS)
+		if err != nil {
+			// Mid-navigation evals fail; a closed tab is the only real failure.
+			if !c.hasTarget(id) {
+				return errors.New("the sign-in tab was closed before sign-in finished")
+			}
+			good = 0
+			continue
+		}
+		if onSite(p.URL, site) && !isLoginURL(p.URL) && !p.AuthWall && !p.Blank {
+			good++
+		} else {
+			good = 0
+		}
+	}
+	return nil
+}
+
+func (c *Camera) hasTarget(id target.ID) bool {
+	res, err := chromedp.CallBrowser(c.browserCtx, target.GetTargets, target.GetTargetsParams{})
+	return err == nil && slices.ContainsFunc(res.TargetInfos, func(t *target.Info) bool { return t.TargetID == id })
+}
+
+// onSite reports whether raw is on site or one of its subdomains.
+func onSite(raw, site string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == site || strings.HasSuffix(h, "."+site)
 }

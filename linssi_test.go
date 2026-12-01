@@ -12,10 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/chromedp/cdproto/network"
 )
 
 func TestPlanTiles(t *testing.T) {
@@ -256,6 +259,14 @@ func site() *httptest.Server {
 	mux.HandleFunc("/inner", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<style>html,body{margin:0;height:100%;overflow:hidden}.wrap{height:100vh;overflow-y:auto}</style><div class="wrap"><div style="height:3000px">long</div></div>`)
 	})
+	// A members page behind a sign-in form; "signing in" sets a cookie and reloads.
+	mux.HandleFunc("/members", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("member"); err == nil && c.Value == "1" {
+			fmt.Fprint(w, `<h1>Your cards</h1>`)
+			return
+		}
+		fmt.Fprint(w, `<h1>Sign in</h1><form><input type="password"></form><script>setTimeout(() => { document.cookie = 'member=1; path=/'; location.reload() }, 3000)</script>`)
+	})
 	mux.HandleFunc("/oops", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<title>Page not found</title><h1>404</h1>`)
 	})
@@ -354,6 +365,16 @@ func TestBrowserAuthReadinessAndTiling(t *testing.T) {
 	}
 	if shot.CSSHeight != 3000 || !strings.Contains(strings.Join(shot.Page.Warnings, "\n"), "scrolls inside an element") {
 		t.Fatalf("inner scroller: height %d, warnings %q", shot.CSSHeight, shot.Page.Warnings)
+	}
+
+	// WaitSignedIn returns once the sign-in form is gone, not before: the
+	// cookie exists only after the fake sign-in.
+	if err := cam.WaitSignedIn(ctx, srv.URL+"/members", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	cookies, err := cam.Cookies()
+	if err != nil || !slices.ContainsFunc(cookies, func(c *network.Cookie) bool { return c.Name == "member" }) {
+		t.Fatalf("WaitSignedIn returned before sign-in: %v", err)
 	}
 
 	if _, err := cam.Capture(ctx, srv.URL+"/", Options{Mask: []string{"["}, Viewport: o.Viewport, Mode: "viewport", Timeout: 5 * time.Second, Format: "png"}); err == nil || !strings.Contains(err.Error(), "invalid selector: [") {
