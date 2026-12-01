@@ -21,6 +21,10 @@ jobs:
               -ldflags "-s -w -X github.com/ashishra0/linssi/cli.Version=${GITHUB_REF_NAME#v}" -o "$bin" ./cmd/linssi
             tar -czf "dist/linssi-$os-$arch.tar.gz" "$bin"; rm "$bin"
           done
+      - name: Release notes
+        # This tag's section of CHANGELOG.md, from its heading to the next one.
+        run: awk -v t="## $GITHUB_REF_NAME" '$0==t{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.tar.gz
+          body_path: notes.md

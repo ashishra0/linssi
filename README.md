@@ -50,6 +50,17 @@ MCP captures default to 1.15 MP per image, about what Claude keeps before it dow
 
 ## Logged-in pages
 
+The quickest way:
+
+```
+linssi login mymind.com      # opens Linssi's browser; sign in, and it saves the session
+linssi mymind.com            # captures of mymind.com and its subdomains now use it
+```
+
+`linssi login` waits until the sign-in screen is gone, saves that site's cookies to Linssi's config folder, and closes the browser if it opened it. Captures use a saved session unless you pass `--storage-state`, `-H` or `--connect`. When the session expires, the capture says so and tells you to run `linssi login` again. It needs Linssi's browser, installed once with `linssi browser --install`.
+
+Or set it up yourself:
+
 1. **A browser you sign in to once.** Linssi has its own browser: [Chrome for Testing](https://developer.chrome.com/blog/chrome-for-testing), with its own name, icon and profile, so it never gets mixed up with the browser you use every day.
 
    ```
@@ -118,9 +129,12 @@ Not in scope, on purpose: clicking, typing and scripted flows. Use a browser-aut
 Known gaps, and room to improve:
 
 - **Signing in takes a separate browser.** Chrome 136 and later won't let tools drive your everyday profile, so you sign in once more in Linssi's browser. Google sign-in may refuse a browser that is being remote-controlled; signing in with email, or exporting a session, works around it.
-- **Session export saves cookies only.** Apps that keep their login in localStorage still need `--connect`.
+- **Saved sessions are cookies only.** `linssi login` and `linssi session export` save cookies; apps that keep their login in localStorage still need `--connect`.
+- **A saved session belongs to a host, not a port.** Signing in to `localhost:3000` also applies to captures of `localhost:8080`.
+- **Some sites can't be signed in to at all.** Sites that block remote-controlled or headless browsers, or demand a CAPTCHA or device check on each visit, stay locked. Linssi warns that it hit a sign-in screen or bot check instead of returning it as the page.
 - **Sign-in detection is a heuristic.** It catches login redirects, password fields, "Sign in with…" or "Continue with…" buttons, and the Apple and Google sign-in buttons. A marketing page with a "Sign up with Google" button gets a false warning, and a sign-in screen built some other way can slip through.
 - **Other page checks are heuristics too.** Loading indicators are found by name (`spinner`, `skeleton`, `shimmer`, `loader` in a class, `aria-busy`, `role="progressbar"`); one named some other way isn't waited for. Error pages and bot checks are recognized by their title, heading or known markers. Content that arrives later than 5 s with no request or indicator pending is missed; use `--expect-text` when you know what should be there.
+- **Pages wider than the screen.** A full-page capture is as wide as the viewport, like the browser window. Content past the right edge (a wide table, a horizontal layout) is cut off without a warning; pick a wider `--size` or capture the element.
 - **Virtualized lists.** A list that renders only the rows on screen has nothing below them to capture. Linssi captures the rendered rows, crops the empty spacer and warns.
 - **Infinite feeds.** A full-page capture scrolls once so lazy content loads, but it doesn't keep loading an endless feed. You get what has loaded.
 - **Speed depends on the site.** A local app captures in under a second. Real sites with fonts, images and trackers take 1–4 s.
