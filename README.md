@@ -121,6 +121,7 @@ Known gaps, and room to improve:
 - **Session export saves cookies only.** Apps that keep their login in localStorage still need `--connect`.
 - **Sign-in detection is a heuristic.** It catches login redirects, password fields, "Sign in with…" or "Continue with…" buttons, and the Apple and Google sign-in buttons. A marketing page with a "Sign up with Google" button gets a false warning, and a sign-in screen built some other way can slip through.
 - **Other page checks are heuristics too.** Loading indicators are found by name (`spinner`, `skeleton`, `shimmer`, `loader` in a class, `aria-busy`, `role="progressbar"`); one named some other way isn't waited for. Error pages and bot checks are recognized by their title, heading or known markers. Content that arrives later than 5 s with no request or indicator pending is missed; use `--expect-text` when you know what should be there.
+- **Virtualized lists.** A list that renders only the rows on screen has nothing below them to capture. Linssi captures the rendered rows, crops the empty spacer and warns.
 - **Infinite feeds.** A full-page capture scrolls once so lazy content loads, but it doesn't keep loading an endless feed. You get what has loaded.
 - **Speed depends on the site.** A local app captures in under a second. Real sites with fonts, images and trackers take 1–4 s.
 - **Platforms.** The install script covers macOS and Linux; Windows uses the release binary or `go install`. `linssi browser --install` has no Chrome for Testing build for Linux on ARM, so pass `--chrome` there.

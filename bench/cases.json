@@ -28,6 +28,9 @@
 
   {"name": "tall-6000", "path": "/tall?h=6000", "category": "tall", "full": true, "expect": "content", "why": "Content at the bottom of a tall page."},
   {"name": "tall-20000", "path": "/tall?h=20000", "category": "tall", "full": true, "expect": "content", "why": "Past Chrome's 16k-pixel texture limit at 1x."},
+  {"name": "body-scroller", "path": "/body-scroller?h=4000", "category": "tall", "full": true, "expect": "content", "why": "body scrolls instead of the document; tools capture one screen and white below."},
+  {"name": "inner-scroller", "path": "/inner-scroller?h=4000", "category": "tall", "full": true, "expect": "content", "why": "An app shell: html and body are locked and a panel scrolls."},
+  {"name": "virtual-list", "path": "/virtual", "category": "tall", "full": true, "expect": "warn", "why": "A virtualized list renders only its first rows; the rest is an empty spacer, and the tool must say the list goes on."},
   {"name": "infinite", "path": "/infinite", "category": "tall", "full": true, "expect": "content", "why": "An endless feed must not hang a full-page capture."},
   {"name": "hang", "path": "/hang", "category": "network", "expect": "content", "why": "A request that never finishes must not block the capture."},
 

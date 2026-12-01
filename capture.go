@@ -352,9 +352,6 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	if settled.Loaders > 0 {
 		warnings = append(warnings, "a loading indicator (spinner, skeleton or progress bar) is still on screen")
 	}
-	if settled.Unlocked {
-		warnings = append(warnings, "page scrolls inside an element, not the document; expanded it to capture the full height (fixed headers and scroll effects may look different)")
-	}
 	if settled.Endless {
 		warnings = append(warnings, "page kept growing while scrolling (an endless feed?); captured what loaded in 5s")
 	}
@@ -371,6 +368,20 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	case "full_page":
 		region = rect{0, 0, layoutW, math.Max(p.DocHeight, layoutH)}
 		tileable = true
+		if _, err := eval[int](ctx, pinBottomJS); err != nil {
+			return nil, err
+		}
+		// A virtualized list or a stretched spacer leaves screens of nothing
+		// below the last content; capturing them only shrinks the real part.
+		ink, err := eval[float64](ctx, inkBottomJS)
+		if err != nil {
+			return nil, err
+		}
+		if bottom := math.Max(math.Ceil(ink)+16, layoutH); ink > 0 && region.H-bottom > layoutH {
+			warnings = append(warnings, fmt.Sprintf("nothing rendered below %d css px of a %d px page (a virtualized list?); captured down to the last content",
+				int(bottom), int(region.H)))
+			region.H = bottom
+		}
 	case "element":
 		b, err := eval[bounds](ctx, boundsJS(o.Selector))
 		if err != nil {
@@ -379,6 +390,7 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 		if region, err = clip(b, o.Padding); err != nil {
 			return nil, fmt.Errorf("cannot capture %s: %w", o.Selector, err)
 		}
+		tileable = true // a long article splits into readable tiles, like a full page
 	default:
 		region = rect{p.ScrollX, p.ScrollY, layoutW, layoutH}
 	}
@@ -494,7 +506,7 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 	if err != nil {
 		return settled, err
 	}
-	endless, unlocked := false, false
+	endless := false
 	if o.ExpectText != "" {
 		if _, err := eval[any](ctx, expectTextJS(o.ExpectText, budget())); err != nil {
 			return settled, err
@@ -511,7 +523,7 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 	}
 	switch o.Mode {
 	case "full_page":
-		if unlocked, err = eval[bool](ctx, unlockScrollJS); err != nil {
+		if _, err = eval[bool](ctx, unlockScrollJS); err != nil {
 			return settled, err
 		}
 		if endless, err = eval[bool](ctx, scrollJS); err != nil {
@@ -541,7 +553,7 @@ func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (sett
 			return settled, err
 		}
 	}
-	settled.Endless, settled.Unlocked = endless, unlocked
+	settled.Endless = endless
 	return settled, nil
 }
 
@@ -709,7 +721,6 @@ type settleResult struct {
 	Fetches    int  `json:"fetches"`
 	Loaders    int  `json:"loaders"`
 	Endless    bool `json:"-"`
-	Unlocked   bool `json:"-"`
 }
 
 type probeResult struct {

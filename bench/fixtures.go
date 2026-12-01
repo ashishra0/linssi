@@ -79,6 +79,14 @@ func fixtures() http.Handler {
 			html(content(`.c{width:200px;height:40px;background:#39f;animation:m 2s ease-in-out infinite alternate}@keyframes m{to{transform:translateX(400px)}}`, `<div id="marker"></div><div class="c"></div>`))
 		case "/hang":
 			html(content("", `<div id="marker"></div><script async src="/never"></script>`))
+		case "/body-scroller": // body, not the document, scrolls
+			html(content(`html{height:100%;overflow:hidden}body{height:100%;overflow-y:auto}`, fmt.Sprintf(`<div style="height:%dpx">An app that scrolls body.</div><div id="marker"></div>`, h)))
+		case "/inner-scroller": // an app shell: the page is locked and a panel scrolls
+			html(page("Dashboard", `html,body{height:100%;overflow:hidden}.wrap{height:100vh;overflow-y:auto}`,
+				header+fmt.Sprintf(`<div class="wrap"><main><div style="height:%dpx">A panel that scrolls.</div><div id="marker"></div></main></div>`, h)))
+		case "/virtual": // only the rows on screen exist; a spacer gives the list its height
+			html(content(`html,body{height:100%;overflow:hidden}.v{height:100vh;overflow-y:auto;position:relative}.row{position:absolute;left:0;right:0;height:40px}`,
+				`<div class="v"><div style="height:40000px;position:relative"><div class="row" style="top:0"><div id="marker"></div></div></div></div>`))
 		case "/infinite":
 			html(content(`.item{height:120px;margin:12px 0;background:#eef}`, `<div id="marker"></div><div id="feed"></div>
 <script>const f=document.getElementById('feed');function more(){for(let i=0;i<20;i++){const d=document.createElement('div');d.className='item';f.append(d)}}more();

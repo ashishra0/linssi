@@ -257,7 +257,7 @@ func site() *httptest.Server {
 		fmt.Fprint(w, `<h1>Home</h1><script>setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<p>Report ready</p>') || (document.title = 'ready'), 900)</script>`)
 	})
 	mux.HandleFunc("/inner", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `<style>html,body{margin:0;height:100%;overflow:hidden}.wrap{height:100vh;overflow-y:auto}</style><div class="wrap"><div style="height:3000px">long</div></div>`)
+		fmt.Fprint(w, `<style>html,body{margin:0;height:100%;overflow:hidden}.wrap{height:100vh;overflow-y:auto}</style><div class="wrap"><div style="height:3000px;display:flex;flex-direction:column;justify-content:space-between"><p>top</p><p>bottom</p></div></div>`)
 	})
 	// A members page behind a sign-in form; "signing in" sets a cookie and reloads.
 	mux.HandleFunc("/members", func(w http.ResponseWriter, r *http.Request) {
@@ -363,7 +363,7 @@ func TestBrowserAuthReadinessAndTiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shot.CSSHeight != 3000 || !strings.Contains(strings.Join(shot.Page.Warnings, "\n"), "scrolls inside an element") {
+	if shot.CSSHeight != 3000 || len(shot.Page.Warnings) != 0 {
 		t.Fatalf("inner scroller: height %d, warnings %q", shot.CSSHeight, shot.Page.Warnings)
 	}
 
@@ -534,5 +534,89 @@ func TestBrowserLateContentAndExpectText(t *testing.T) {
 	shot, err := cam.Capture(ctx, srv.URL+"/oops", opts("viewport"))
 	if err != nil || !has(shot, "error page") {
 		t.Fatalf("200 error page: %v %v", err, shot.Page.Warnings)
+	}
+}
+
+// Layouts that scroll in unusual ways, checked by pixel, not just by size.
+func TestBrowserScrollLayouts(t *testing.T) {
+	cam := camera(t)
+	bands := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, `<section style="height:500px;background:hsl(%d 70%% 80%%)">Section %d</section>`, i*37%360, i+1)
+		}
+		return b.String()
+	}
+	pages := map[string]string{
+		"/body-scroller": `<style>html{height:100%;overflow:hidden}body{margin:0;height:100%;overflow-y:auto}</style>` + bands(8),
+		"/fixed-bottom":  `<style>body{margin:0}.bar{position:fixed;bottom:0;left:0;right:0;height:60px;background:#f00}</style>` + bands(8) + `<div class="bar"></div>`,
+		"/virtual": `<style>html,body{margin:0;height:100%;overflow:hidden}.v{height:100vh;overflow:auto;position:relative}.row{position:absolute;height:50px}</style>
+			<div class="v"><div style="height:50000px;position:relative"></div></div><script>
+			const inner = document.querySelector('.v').firstChild;
+			for (let i = 0; i < 13; i++) inner.insertAdjacentHTML('beforeend', '<div class="row" style="top:' + i * 50 + 'px">Row ' + i + '</div>')</script>`,
+		"/tall-article": `<style>body{margin:0}</style><article id="post">` + bands(30) + `</article>`,
+		"/shadow":       `<div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML = '<div id="inner" style="height:100px;background:#0a0">in shadow</div>'</script>`,
+	}
+	mux := http.NewServeMux()
+	for path, html := range pages {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "<!doctype html>"+html) })
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	ctx := context.Background()
+	shoot := func(path, selector string) *Capture {
+		t.Helper()
+		o := Options{Viewport: Viewport{800, 600, 1, false}, Mode: "full_page", Timeout: 15 * time.Second, Format: "png", MaxPixels: 1_150_000}
+		if selector != "" {
+			o.Mode, o.Selector = "element", selector
+		}
+		shot, err := cam.Capture(ctx, srv.URL+path, o)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return shot
+	}
+	pixel := func(img []byte, x, y int) color.RGBA {
+		t.Helper()
+		m, err := png.Decode(bytes.NewReader(img))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if y < 0 {
+			y += m.Bounds().Dy()
+		}
+		return color.RGBAModel.Convert(m.At(x, y)).(color.RGBA)
+	}
+	white := color.RGBA{255, 255, 255, 255}
+	red := color.RGBA{255, 0, 0, 255}
+
+	// body is the scroller: the whole page renders, not one screen and then white.
+	shot := shoot("/body-scroller", "")
+	if shot.CSSHeight != 4000 || pixel(shot.Images[len(shot.Images)-1], 400, -10) == white {
+		t.Fatalf("body scroller: height %d, bottom is white", shot.CSSHeight)
+	}
+
+	// A bar fixed to the bottom of the screen sits at the bottom of the page, not mid-page.
+	shot = shoot("/fixed-bottom", "")
+	if pixel(shot.Images[0], 400, 570) == red || pixel(shot.Images[len(shot.Images)-1], 400, -10) != red {
+		t.Fatal("bottom bar painted over the page instead of at its bottom")
+	}
+
+	// A virtual list's empty spacer is cropped, with a warning, not 50,000 px of white.
+	shot = shoot("/virtual", "")
+	if shot.CSSHeight > 1000 || !strings.Contains(strings.Join(shot.Page.Warnings, "\n"), "virtualized") {
+		t.Fatalf("virtual list: height %d, warnings %q", shot.CSSHeight, shot.Page.Warnings)
+	}
+
+	// A long element splits into readable tiles instead of shrinking into one image.
+	shot = shoot("/tall-article", "#post")
+	if len(shot.Images) < 2 || shot.Scale < 0.75 {
+		t.Fatalf("tall element: %d image(s) at %.2fx", len(shot.Images), shot.Scale)
+	}
+
+	// Selectors reach into open shadow roots, and web components aren't a blank page.
+	shot = shoot("/shadow", "#inner")
+	if shot.CSSHeight != 100 || len(shot.Page.Warnings) != 0 {
+		t.Fatalf("shadow element: height %d, warnings %q", shot.CSSHeight, shot.Page.Warnings)
 	}
 }

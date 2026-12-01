@@ -116,9 +116,9 @@ const changeTrackerJS = `(() => {
 // height. It reports whether it changed anything.
 const unlockScrollJS = `(() => {
   const d = document.documentElement, b = document.body;
-  if (!b || Math.max(b.scrollHeight, d.scrollHeight) > innerHeight + 1) return false;
+  if (!b || (document.scrollingElement ?? d).scrollHeight > innerHeight + 1) return false;
   let el = null;
-  for (const e of b.querySelectorAll('*')) {
+  for (const e of [b, ...b.querySelectorAll('*')]) {
     if (e.scrollHeight <= e.clientHeight + 1 || !/auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) continue;
     const r = e.getBoundingClientRect();
     if (r.width < innerWidth / 2 || r.height < innerHeight / 2) continue;
@@ -127,6 +127,7 @@ const unlockScrollJS = `(() => {
   if (!el) return false;
   el.scrollTop = 0;
   for (let e = el; e; e = e.parentElement) {
+    e.dataset.linssiUnlocked = ''; // inkBottomJS ignores these stretched backgrounds
     const pos = getComputedStyle(e).position;
     e.style.setProperty('height', 'auto', 'important');
     e.style.setProperty('max-height', 'none', 'important');
@@ -196,10 +197,12 @@ const probeJS = `(() => {
     url: location.href,
     status: nav && nav.responseStatus ? nav.responseStatus : null,
     title: document.title,
-    blank: !body || (text === 0 && !media),
+    // innerText skips shadow DOM, so a page built from web components counts as content.
+    blank: !body || (text === 0 && !media && ![...body.querySelectorAll('*')].some(e => e.shadowRoot)),
     authWall, errorPage, challenge, overlay,
     scrollX, scrollY,
-    docHeight: Math.max(body?.scrollHeight ?? 0, document.documentElement.scrollHeight),
+    // body.scrollHeight is body's own scrolled content when body is the scroller; it isn't page height.
+    docHeight: Math.max(document.scrollingElement?.scrollHeight ?? 0, document.documentElement.scrollHeight),
     innerWidth, innerHeight,
   };
 })()`
@@ -209,12 +212,25 @@ func quote(s string) string {
 	return string(b)
 }
 
+// deepQueryJS defines deepQuery(selector), which finds the first match in the
+// document, then in open shadow roots, so web components' insides can be captured.
+const deepQueryJS = `const deepQuery = (sel, root = document) => {
+    const el = root.querySelector(sel);
+    if (el) return el;
+    for (const host of root.querySelectorAll('*')) {
+      const found = host.shadowRoot && deepQuery(sel, host.shadowRoot);
+      if (found) return found;
+    }
+    return null;
+  };`
+
 // waitForJS polls until selector matches, then optionally centers it on screen.
 func waitForJS(selector string, budgetMS int64, scroll bool) string {
 	return fmt.Sprintf(`(async () => {
   const selector = %s, deadline = Date.now() + %d;
+  `+deepQueryJS+`
   const find = () => {
-    try { return document.querySelector(selector); }
+    try { return deepQuery(selector); }
     catch { throw new Error('invalid selector: ' + selector); }
   };
   let el;
@@ -246,8 +262,9 @@ func expectTextJS(text string, budgetMS int64) string {
 func boundsJS(selector string) string {
 	return fmt.Sprintf(`(() => {
   const selector = %s;
+  `+deepQueryJS+`
   let el;
-  try { el = document.querySelector(selector); }
+  try { el = deepQuery(selector); }
   catch { throw new Error('invalid selector: ' + selector); }
   if (!el) throw new Error('selector disappeared: ' + selector);
   const r = el.getBoundingClientRect();
@@ -293,3 +310,56 @@ func stabilizeJS(freeze bool, hide, mask []string) string {
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 })()`, freeze, h, m)
 }
+
+// pinBottomJS runs before a full-page capture. A bar fixed to the bottom of
+// the screen (a cookie banner, a chat button, a tab bar) would paint at the
+// bottom of the first screen, over the middle of the page; this moves it to
+// the bottom of the page, where someone scrolling to the end sees it.
+const pinBottomJS = `(() => {
+  const docH = (document.scrollingElement ?? document.documentElement).scrollHeight;
+  const bars = [...document.querySelectorAll('body *')].filter(el => {
+    if (getComputedStyle(el).position !== 'fixed') return false;
+    const r = el.getBoundingClientRect();
+    return r.height > 0 && r.height < innerHeight / 2 && r.top >= innerHeight / 2;
+  });
+  for (const el of bars) {
+    const want = docH - innerHeight + el.getBoundingClientRect().top;
+    el.style.setProperty('position', 'absolute', 'important');
+    el.style.setProperty('bottom', 'auto', 'important');
+    el.style.setProperty('top', '0px', 'important');
+    const at = el.getBoundingClientRect().top + scrollY; // where top:0 lands in its containing block
+    el.style.setProperty('top', (want - at) + 'px', 'important');
+  }
+  return bars.length;
+})()`
+
+// inkBottomJS reports, in document px, the bottom of the lowest thing on the
+// page that paints content: text, media, form controls, a background image, or
+// a background color other than the page's. Scroll panels unlockScrollJS
+// stretched don't count: around a virtual list they are the empty part.
+const inkBottomJS = `(() => {
+  let bottom = 0;
+  const clear = c => c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
+  const b = document.body, d = document.documentElement;
+  let page = b ? getComputedStyle(b).backgroundColor : 'transparent';
+  if (clear(page)) page = getComputedStyle(d).backgroundColor;
+  if (clear(page)) page = 'rgb(255, 255, 255)';
+  const range = document.createRange();
+  const walk = document.createTreeWalker(document.body ?? document.documentElement, NodeFilter.SHOW_TEXT);
+  for (let n; (n = walk.nextNode());) {
+    if (!n.data.trim()) continue;
+    range.selectNodeContents(n);
+    const r = range.getBoundingClientRect();
+    if (r.height > 0) bottom = Math.max(bottom, r.bottom);
+  }
+  for (const el of document.querySelectorAll('body *')) {
+    if (!el.matches('img, svg, canvas, video, iframe, input, textarea, select, button, hr')) {
+      if ('linssiUnlocked' in el.dataset) continue;
+      const cs = getComputedStyle(el);
+      if (cs.backgroundImage === 'none' && (clear(cs.backgroundColor) || cs.backgroundColor === page)) continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) bottom = Math.max(bottom, r.bottom);
+  }
+  return bottom + scrollY;
+})()`
