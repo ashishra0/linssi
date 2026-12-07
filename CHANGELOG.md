@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+Linssi can now get a page into the state worth capturing, without Playwright.
+
+### Added
+- Steps: `actions` on the MCP `capture` tool (and `--click`, `--hover`, `--type`, `--press`, `--scroll`, `--step` on the command line) click, type, press keys, hover, scroll, pick `<select>` options and wait, before the shot. Targets are visible text or CSS selectors. The page settles after every step, and navigations a step starts are followed.
+- Sessions: `session` keeps a tab open across MCP calls, so an agent can work step by step; a call without `url` carries on where the last one left off.
+- A failed step returns an error naming the step and why (not found, covered, disabled, not a field), with a screenshot of where it stopped.
+- `alert`, `confirm` and "Leave site?" dialogs are accepted and listed in the warnings, instead of freezing the page until the timeout.
+- Sessions start each call clean: headers from an earlier call aren't sent again, and what a shot changed for itself (hide, mask, freeze, full-page layout) is undone. A session whose page hangs or crashes closes and says so.
+- Typing checks its work: a read-only field or no focused field is an error, and a field that rejects or reformats the text is noted.
+- Warning when a navigation fails (DNS error, refused connection), instead of returning the browser's error page as the site.
+
+### Fixed
+- A `data:` URL that Chrome never reports finished (a date input's icon, for one) no longer holds every capture of that page for 2 s.
+- A page that replaces `requestAnimationFrame` or `setTimeout`, or a tab in the background, no longer stalls settling until the timeout.
+- Closing a camera twice no longer panics.
+- Element captures of something hidden (inside a closed `<details>`, say) fail with a reason, instead of capturing an unrelated strip of the page.
+
+
 ## v0.3.0
 
 A capture is either right or says why not. On the benchmark's 50 local pages, Linssi returns no wrong image reported as fine.

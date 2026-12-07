@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ashishra0/linssi"
 	"github.com/chromedp/cdproto/network"
@@ -95,6 +97,9 @@ func TestMCPCaptureTool(t *testing.T) {
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "capture" {
 		t.Fatalf("tools: %+v %v", tools, err)
+	}
+	if raw, _ := json.Marshal(tools.Tools[0].InputSchema); !strings.Contains(string(raw), `"enum":["click","type","press","hover","scroll","select","wait"]`) {
+		t.Fatalf("schema lacks the step kinds: %s", raw)
 	}
 
 	out := filepath.Join(t.TempDir(), "nested", "tall.png")
@@ -205,5 +210,194 @@ func TestSavedSession(t *testing.T) {
 	save("127.0.0.1", "fresh")
 	if got := text(); strings.Contains(got, "Warning") {
 		t.Fatalf("fresh session: %s", got)
+	}
+}
+
+func TestMCPSessionsAndSteps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<title>Counter</title><button onclick="n.textContent = +n.textContent + 1">Add one</button> count <b id="n">0</b>`))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	pool := &Cameras{slots: make(chan struct{}, 4)}
+	defer pool.close()
+	serverT, clientT := mcp.NewInMemoryTransports()
+	if _, err := newServer(pool, Extension{}).Connect(ctx, serverT, nil); err != nil {
+		t.Fatal(err)
+	}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	call := func(args map[string]any) (*mcp.CallToolResult, string) {
+		t.Helper()
+		args["size"] = "320x240"
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "capture", Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, res.Content[len(res.Content)-1].(*mcp.TextContent).Text
+	}
+	click := []map[string]any{{"do": "click", "text": "Add one"}}
+
+	if res, text := call(map[string]any{"session": "s1"}); !res.IsError || !strings.Contains(text, "no session") {
+		t.Fatalf("unknown session without url: %v %s", res.IsError, text)
+	}
+	if res, text := call(map[string]any{}); !res.IsError || !strings.Contains(text, "url is required") {
+		t.Fatalf("no url, no session: %s", text)
+	}
+	if res, text := call(map[string]any{"url": srv.URL, "session": "s1", "actions": click}); res.IsError {
+		t.Fatal(text)
+	}
+	// Carrying on keeps the count; each click adds one more.
+	if res, text := call(map[string]any{"session": "s1", "actions": click, "expect_text": "count 2"}); res.IsError {
+		t.Fatal(text)
+	}
+	// A fresh capture, with no session, starts from scratch.
+	if res, text := call(map[string]any{"url": srv.URL, "actions": click, "expect_text": "count 1"}); res.IsError {
+		t.Fatal(text)
+	}
+	// A bad step is rejected before the browser, with the step named.
+	if res, text := call(map[string]any{"url": srv.URL, "actions": []map[string]any{{"do": "tap"}}}); !res.IsError || !strings.Contains(text, `tap does not equal any of`) {
+		t.Fatalf("bad step: %s", text)
+	}
+	// A failed step comes back with a picture of the page.
+	res, text := call(map[string]any{"session": "s1", "actions": []map[string]any{{"do": "click", "text": "Nope"}}, "timeout_seconds": 10})
+	if !res.IsError || !strings.Contains(text, `step 1 (click text "Nope")`) {
+		t.Fatalf("failed step: %s", text)
+	}
+	if _, ok := res.Content[0].(*mcp.ImageContent); !ok {
+		t.Fatalf("failed step has no image: %+v", res.Content)
+	}
+	// Past maxSessions, the least recently used session closes.
+	for i := range maxSessions {
+		if res, text := call(map[string]any{"url": srv.URL, "session": fmt.Sprint("x", i)}); res.IsError {
+			t.Fatal(text)
+		}
+	}
+	if res, text := call(map[string]any{"session": "s1"}); !res.IsError || !strings.Contains(text, "no session") {
+		t.Fatalf("s1 should have been closed: %s", text)
+	}
+	if n := len(pool.sessions); n != maxSessions {
+		t.Fatalf("%d sessions open", n)
+	}
+}
+
+// TestMCPChaos hammers the server: one session from many callers at once,
+// more sessions than allowed, cancelled calls, and a browser that dies.
+func TestMCPChaos(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			time.Sleep(3 * time.Second)
+		}
+		w.Write([]byte(`<title>Counter</title><button onclick="n.textContent = +n.textContent + 1">Add one</button> count <b id="n">0</b>`))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	pool := &Cameras{slots: make(chan struct{}, 4)}
+	defer pool.close()
+	serverT, clientT := mcp.NewInMemoryTransports()
+	if _, err := newServer(pool, Extension{}).Connect(ctx, serverT, nil); err != nil {
+		t.Fatal(err)
+	}
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	call := func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, string, error) {
+		args["size"] = "320x240"
+		res, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "capture", Arguments: args})
+		if err != nil {
+			return nil, "", err
+		}
+		return res, res.Content[len(res.Content)-1].(*mcp.TextContent).Text, nil
+	}
+	click := []map[string]any{{"do": "click", "text": "Add one"}}
+
+	// Ten callers clicking in one session at once: every click lands, one at a time.
+	if res, text, _ := call(ctx, map[string]any{"url": srv.URL, "session": "shared"}); res.IsError {
+		t.Fatal(text)
+	}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if res, text, err := call(ctx, map[string]any{"session": "shared", "actions": click}); err != nil || res.IsError {
+				t.Errorf("parallel click: %v %s", err, text)
+			}
+		})
+	}
+	wg.Wait()
+	if res, text, _ := call(ctx, map[string]any{"session": "shared", "expect_text": "count 10", "timeout_seconds": 3}); res.IsError {
+		t.Fatalf("after 10 parallel clicks: %s", text)
+	}
+
+	// Twenty sessions at once, against a limit of eight: all succeed.
+	for i := range 20 {
+		wg.Go(func() {
+			if res, text, err := call(ctx, map[string]any{"url": srv.URL, "session": fmt.Sprint("many", i), "actions": click}); err != nil || res.IsError {
+				t.Errorf("session %d: %v %s", i, err, text)
+			}
+		})
+	}
+	wg.Wait()
+	pool.mu.Lock()
+	open := len(pool.sessions)
+	pool.mu.Unlock()
+	if open > maxSessions {
+		t.Fatalf("%d sessions open, limit %d", open, maxSessions)
+	}
+
+	// A busy session survives eviction: start a slow load, then open eight more.
+	slow := make(chan string, 1)
+	go func() {
+		res, text, err := call(ctx, map[string]any{"url": srv.URL + "/slow", "session": "slow"})
+		if err != nil || res.IsError {
+			slow <- fmt.Sprint(err, text)
+		}
+		close(slow)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	for i := range maxSessions {
+		if res, text, _ := call(ctx, map[string]any{"url": srv.URL, "session": fmt.Sprint("evict", i)}); res.IsError {
+			t.Fatal(text)
+		}
+	}
+	if msg := <-slow; msg != "" {
+		t.Fatalf("busy session was closed under it: %s", msg)
+	}
+
+	// A cancelled call leaves the session usable.
+	cctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	call(cctx, map[string]any{"url": srv.URL + "/slow", "session": "cancel"})
+	cancel()
+	if res, text, _ := call(ctx, map[string]any{"url": srv.URL, "session": "cancel", "actions": click, "expect_text": "count 1"}); res.IsError {
+		t.Fatalf("after cancel: %s", text)
+	}
+
+	// A page stuck in a script ends its session; the next call with a url starts fresh.
+	freeze := []map[string]any{{"do": "press", "value": "Enter"}}
+	stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<h1>Stuck</h1><script>addEventListener('keydown', () => { for (;;) {} })</script>`))
+	}))
+	defer stuck.Close()
+	call(ctx, map[string]any{"url": stuck.URL, "session": "stuck"})
+	if res, text, _ := call(ctx, map[string]any{"session": "stuck", "actions": freeze, "timeout_seconds": 3}); !res.IsError || !strings.Contains(text, "stopped responding") {
+		t.Fatalf("stuck page: %s", text)
+	}
+	if res, text, _ := call(ctx, map[string]any{"url": srv.URL, "session": "stuck", "timeout_seconds": 10}); res.IsError {
+		t.Fatalf("after a stuck page: %s", text)
+	}
+
+	// The browser dies: sessions say so, and the next call recovers.
+	pool.mu.Lock()
+	pool.cam.Close()
+	pool.mu.Unlock()
+	if res, text, _ := call(ctx, map[string]any{"session": "cancel"}); !res.IsError || !strings.Contains(text, "session") {
+		t.Fatalf("lost session: %v %s", res.IsError, text)
+	}
+	if res, text, _ := call(ctx, map[string]any{"url": srv.URL, "session": "cancel", "actions": click, "expect_text": "count 1"}); res.IsError {
+		t.Fatalf("after browser restart: %s", text)
 	}
 }

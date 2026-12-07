@@ -113,4 +113,4 @@ Fix what the benchmark finds. Likely first fixes:
 
 ## Out of scope
 
-Clicking, typing and scripted flows; that's Playwright's job. Linssi works alongside it through `--connect`. No hosted service until local use is clearly winning.
+Full test automation (assertions, drag and drop, multi-tab flows); that's Playwright's job. Linssi does the steps it takes to get a page into the state worth capturing: click, type, press, hover, scroll, select, wait. No hosted service until local use is clearly winning.

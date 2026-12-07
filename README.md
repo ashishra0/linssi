@@ -11,6 +11,7 @@ linssi --storage-state auth.json app.dev    # cookies + localStorage from a file
 linssi -H 'Authorization: Bearer TOKEN' localhost:8080/admin
 linssi --full --max-pixels 1150000 app.dev  # readable tiles sized for a model
 linssi --freeze --hide '#cookie-banner' --mask '.timestamp' app.dev
+linssi --click 'text=Settings' --click 'text=Billing' --selector '[role=dialog]' localhost:3000
 cat urls.txt | linssi - -o shots/           # concurrent batch
 ```
 
@@ -39,7 +40,7 @@ Cursor and any other MCP client: command `linssi`, args `["mcp"]`. For Cursor, a
 
 Add `"--connect", "9222"` to the args to capture signed-in pages (see below). If the installer said its folder isn't on your PATH, use the full path it printed as the command.
 
-The server has one tool, `capture`. It returns the image inline, or ordered tiles for tall pages, plus a report:
+The server has one tool, `capture`. It loads a page, optionally clicks and types on it, and returns the image inline, or ordered tiles for tall pages, plus a report:
 
 ```json
 {"status":"ok","url":"http://localhost:3000/billing","mode":"element","selector":"#plan","css_width":480,"css_height":312,"scale":2,"tiles":1,
@@ -47,6 +48,52 @@ The server has one tool, `capture`. It returns the image inline, or ordered tile
 ```
 
 MCP captures default to 1.15 MP per image, about what Claude keeps before it downscales. Pass `max_pixels: 0` to turn the budget off.
+
+## Clicking and typing
+
+To get a page into the state you want to show (a modal open, a form filled in, a tab picked), give the capture steps. They run in order after the page loads, and the page settles after each one, the same way it does before the shutter: requests, spinners, animations and any navigation the step started.
+
+```json
+{"url": "localhost:3000", "actions": [
+  {"do": "click", "text": "Settings"},
+  {"do": "type", "text": "Email", "value": "ada@example.com"},
+  {"do": "select", "text": "Plan", "value": "Pro"},
+  {"do": "press", "value": "Enter"},
+  {"do": "wait", "text": "Saved"}
+], "selector": "[role=dialog]"}
+```
+
+| Step | Does | Needs |
+|---|---|---|
+| `click` | clicks the element's middle with a real mouse event | `text` or `selector` |
+| `type` | replaces the field's text with `value`; with no target, types into whatever has focus | `value`, optional target |
+| `press` | presses a key: `Enter`, `Escape`, `Tab`, `ArrowDown`, `Control+A`, `Shift+Tab`… | `value`, optional target to focus first |
+| `hover` | moves the mouse over the element | `text` or `selector` |
+| `scroll` | scrolls the element into view, or by `y` pixels | target or `y` |
+| `select` | picks a `<select>` option by its label or value | target and `value` |
+| `wait` | waits for `text` or `selector` to show, or `ms` milliseconds | one of them |
+
+`text` matches what you'd read on screen: an element's visible text, its label, placeholder, `aria-label`, `title` or `alt`. An exact match wins over a partial one, and when several elements match, the first is used and the report says how many there were. A step waits up to 5 s for its target to be visible, enabled and not covered by something else; add a `wait` step for slower content.
+
+When a step fails, the result is an error that names the step and says why (`step 2 (click text "Billing"): covered by <div.modal-backdrop>`), with a screenshot of the page as the step left it.
+
+Steps also handle what would otherwise stall a page: `alert`, `confirm` and "Leave site?" dialogs are accepted and listed in the warnings, and links and `window.open` calls that would open a new tab load in the same one.
+
+**Sessions.** To work step by step, pass the same `session` name on each call. The tab stays open, and a call with no `url` carries on from the page the last call left:
+
+```json
+{"url": "localhost:3000", "session": "demo"}
+{"session": "demo", "actions": [{"do": "click", "text": "New project"}]}
+{"session": "demo", "actions": [{"do": "type", "text": "Name", "value": "Lighthouse"}], "selector": "form"}
+```
+
+Up to 8 sessions stay open; past that, the least recently used one closes, and a session idle for 15 minutes closes on its own.
+
+On the command line, `--click`, `--hover`, `--type`, `--press` and `--scroll` add steps in the order given. A target is a CSS selector, or `text=LABEL` to match visible text. `--step '{"do":"select","selector":"#plan","value":"Pro"}'` takes any step as JSON.
+
+```
+linssi --click '#email' --type 'ada@example.com' --press Enter --wait-for '.dashboard' localhost:3000/login
+```
 
 ## Logged-in pages
 
@@ -124,9 +171,11 @@ Website: `site/` is a static site, deployed to Cloudflare at linssi.app with `np
 
 ## Limitations
 
-Not in scope, on purpose: clicking, typing and scripted flows. Use a browser-automation tool to get the page into the right state, then capture with Linssi.
-
 Known gaps, and room to improve:
+
+- **Steps can't reach into iframes**, closed shadow roots, file pickers or native date pickers (date inputs take a typed `value` instead). A step that can't find its target inside an iframe says so; capture the frame's own URL.
+- **Steps aren't a test runner.** There are no assertions beyond `wait` and `expect_text`, no drag and drop, and no multi-tab flows: new tabs load in the same tab.
+- **Each step settles like a page load.** That's what keeps the shot right, but on a heavy site a step can take a second or two, where a raw automation tool would screenshot sooner and catch the page mid-change.
 
 - **Signing in takes a separate browser.** Chrome 136 and later won't let tools drive your everyday profile, so you sign in once more in Linssi's browser. Google sign-in may refuse a browser that is being remote-controlled; signing in with email, or exporting a session, works around it.
 - **Saved sessions are cookies only.** `linssi login` and `linssi session export` save cookies; apps that keep their login in localStorage still need `--connect`.

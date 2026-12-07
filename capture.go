@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +60,19 @@ type Options struct {
 	Mask       []string
 	Headers    map[string]string
 	Storage    *StorageState
+	// Actions run in order after the page loads and before the shot.
+	Actions []Action
 }
+
+// StepError is an action that failed. Shot, when not nil, shows the page as
+// the failed step left it, so the caller can see why.
+type StepError struct {
+	Err  error
+	Shot *Capture
+}
+
+func (e *StepError) Error() string { return e.Err.Error() }
+func (e *StepError) Unwrap() error { return e.Err }
 
 // PageInfo is what the page looked like when the shutter fired.
 type PageInfo struct {
@@ -94,6 +107,7 @@ type Camera struct {
 	userAgent  string
 	attached   bool
 	profileDir string
+	closeOnce  sync.Once
 }
 
 // Launch starts a headless Chrome-family browser with a throwaway profile.
@@ -159,22 +173,106 @@ func Attach(target string) (*Camera, error) {
 func (c *Camera) Alive() bool { return c.browserCtx.Err() == nil }
 
 // Close shuts a launched browser down and deletes its profile. An attached
-// browser keeps running.
+// browser keeps running. Closing twice is fine.
 func (c *Camera) Close() {
-	c.cancel()
-	if c.profileDir != "" {
-		os.RemoveAll(c.profileDir)
-	}
+	c.closeOnce.Do(func() {
+		c.cancel()
+		if c.profileDir != "" {
+			os.RemoveAll(c.profileDir)
+		}
+	})
 }
 
 // Capture loads url in a fresh tab and takes the shot described by o.
 func (c *Camera) Capture(ctx context.Context, rawURL string, o Options) (*Capture, error) {
-	started := time.Now()
+	t, err := c.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer t.Close()
+	return t.Capture(ctx, rawURL, o)
+}
+
+// Tab is one browser tab. A capture normally gets a fresh one; keeping a Tab
+// lets the next capture carry on from the page the last one left.
+type Tab struct {
+	cam      *Camera
+	ctx      context.Context
+	close    func()
+	mu       sync.Mutex // one capture at a time
+	used     bool
+	dialogMu sync.Mutex
+	dialogs  []string // dialogs accepted since the last capture read them
+}
+
+// Open opens a new tab. Close it when done.
+func (c *Camera) Open() (*Tab, error) {
 	tab, closeTab := chromedp.NewContext(c.browserCtx)
-	defer closeTab()
 	// The first call opens the tab; only later calls may carry a deadline.
 	if err := chromedp.Do(tab); err != nil {
+		closeTab()
 		return nil, fmt.Errorf("opening a tab: %w", err)
+	}
+	t := &Tab{cam: c, ctx: tab, close: closeTab}
+	// alert(), confirm() and beforeunload freeze the page until answered, so
+	// accept every one for the tab's whole life, even between captures, and
+	// tell the next capture what they said.
+	dialogs := chromedp.Events(tab, page.JavascriptDialogOpening)
+	go func() {
+		for ev, err := range dialogs {
+			if err != nil {
+				return
+			}
+			t.dialogMu.Lock()
+			if len(t.dialogs) < 5 {
+				msg := ev.Message
+				if len(msg) > 120 {
+					msg = msg[:120] + "…"
+				}
+				t.dialogs = append(t.dialogs, fmt.Sprintf("accepted the page's %s dialog: %q", ev.Type, msg))
+			}
+			t.dialogMu.Unlock()
+			go chromedp.Call(tab, page.HandleJavaScriptDialog, page.HandleJavaScriptDialogParams{Accept: true, PromptText: ev.DefaultPrompt})
+		}
+	}()
+	return t, nil
+}
+
+// Alive reports whether the tab and its browser are still there.
+func (t *Tab) Alive() bool { return t.ctx.Err() == nil }
+
+// Close closes the tab.
+func (t *Tab) Close() { t.close() }
+
+// Responsive reports whether the tab's page still answers within 2s. A page
+// stuck in a script or crashed doesn't, and won't recover.
+func (t *Tab) Responsive() bool {
+	if !t.Alive() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, 2*time.Second)
+	defer cancel()
+	_, err := eval[int](ctx, "1")
+	return err == nil || isNavErr(err)
+}
+
+// Capture takes the shot described by o. With a URL it loads that page
+// first; with none it stays on the page the tab already shows. Captures on
+// one tab run one at a time.
+func (t *Tab) Capture(ctx context.Context, rawURL string, o Options) (*Capture, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.Alive() {
+		return nil, errors.New("the tab is closed")
+	}
+	if rawURL == "" && !t.used {
+		return nil, errors.New("nothing is loaded yet; pass a URL")
+	}
+	started := time.Now()
+	tab := t.ctx
+	if t.cam.attached {
+		// A visible browser throttles background tabs; work in front.
+		chromedp.Call(tab, page.BringToFront, cdp.Empty{})
 	}
 	ctx, cancel := context.WithTimeout(mergeCancel(tab, ctx), o.Timeout)
 	defer cancel()
@@ -233,24 +331,34 @@ func (c *Camera) Capture(ctx context.Context, rawURL string, o Options) (*Captur
 		}
 	})
 
-	shot, err := c.shoot(ctx, rawURL, o, started)
+	shot, err := t.shoot(ctx, rawURL, o, started)
 	stopListening()
 	listen.Wait()
-	if errors.Is(err, context.DeadlineExceeded) {
+	var step *StepError
+	if errors.As(err, &step) {
+		shot = step.Shot
+	} else if errors.Is(err, context.DeadlineExceeded) {
 		return nil, fmt.Errorf("timed out after %s", o.Timeout)
+	}
+	if shot != nil {
+		t.dialogMu.Lock()
+		shot.Page.Warnings = append(shot.Page.Warnings, t.dialogs...)
+		t.dialogs = nil
+		t.dialogMu.Unlock()
+		if len(errs) > 0 {
+			shot.Page.Warnings = append(shot.Page.Warnings,
+				fmt.Sprintf("%d console error(s): %s", len(errs), strings.Join(errs, " | ")))
+		}
+		shot.Page.ElapsedMS = time.Since(started).Milliseconds()
 	}
 	if err != nil {
 		return nil, err
 	}
-	if len(errs) > 0 {
-		shot.Page.Warnings = append(shot.Page.Warnings,
-			fmt.Sprintf("%d console error(s): %s", len(errs), strings.Join(errs, " | ")))
-	}
-	shot.Page.ElapsedMS = time.Since(started).Milliseconds()
 	return shot, nil
 }
 
-func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started time.Time) (*Capture, error) {
+func (t *Tab) shoot(ctx context.Context, rawURL string, o Options, started time.Time) (*Capture, error) {
+	c := t.cam
 	v := o.Viewport
 	if _, err := chromedp.Call(ctx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
 		Width: int64(v.Width), Height: int64(v.Height), DeviceScaleFactor: v.Scale, Mobile: v.Mobile,
@@ -279,14 +387,14 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	if _, err := chromedp.Call(ctx, network.Enable, network.EnableParams{}); err != nil {
 		return nil, err
 	}
-	if len(o.Headers) > 0 {
-		headers := network.Headers{}
-		for k, val := range o.Headers {
-			headers[k] = val
-		}
-		if _, err := chromedp.Call(ctx, network.SetExtraHTTPHeaders, network.SetExtraHTTPHeadersParams{Headers: headers}); err != nil {
-			return nil, err
-		}
+	// Set even when empty: in a session, an earlier call's headers (a token)
+	// must not ride along on this call's requests.
+	headers := network.Headers{}
+	for k, val := range o.Headers {
+		headers[k] = val
+	}
+	if _, err := chromedp.Call(ctx, network.SetExtraHTTPHeaders, network.SetExtraHTTPHeadersParams{Headers: headers}); err != nil {
+		return nil, err
 	}
 	if s := o.Storage; s != nil {
 		if len(s.Cookies) > 0 {
@@ -301,10 +409,88 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 		}
 	}
 
-	settled, warnings, err := c.load(ctx, rawURL, o, started)
+	if !t.used {
+		if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: changeTrackerJS}); err != nil {
+			return nil, err
+		}
+	}
+	w := watchPage(ctx)
+	requested, want := rawURL, 0
+	if rawURL == "" {
+		// Carrying on: undo what the last shot changed for itself, and judge
+		// sign-in redirects from the page the tab was on.
+		if _, err := eval[any](ctx, restoreJS); err != nil {
+			return nil, fmt.Errorf("reading the page: %w", err)
+		}
+		var err error
+		if requested, err = eval[string](ctx, "location.href"); err != nil {
+			return nil, fmt.Errorf("reading the page: %w", err)
+		}
+	} else {
+		t.used = true
+		if err := navigate(ctx, rawURL); err != nil {
+			return nil, err
+		}
+		want = 1
+	}
+	settled, warnings, err := ready(ctx, w, want, o, started, len(o.Actions) == 0, nil)
 	if err != nil {
 		return nil, err
 	}
+	fail := func(err error, what string) error {
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out after %s", o.Timeout)
+			if u := w.pending(); u != "" {
+				err = fmt.Errorf("timed out after %s waiting for %s to load", o.Timeout, u)
+			}
+		}
+		err = fmt.Errorf("%s: %w", what, err)
+		// Show where it got stuck, with a little time of its own if the step used it all up.
+		pctx, done := context.WithTimeout(t.ctx, 2*time.Second)
+		defer done()
+		stuck := o
+		stuck.Mode, stuck.Selector, stuck.Padding = "viewport", "", 0
+		shot, _ := photo(pctx, requested, stuck, settleResult{Quiet: true}, warnings, true)
+		return &StepError{Err: err, Shot: shot}
+	}
+	for i, a := range o.Actions {
+		before := w.counts()
+		note, err := act(ctx, a)
+		if note != "" {
+			warnings = append(warnings, fmt.Sprintf("step %d: %s", i+1, note))
+		}
+		if err != nil && isNavErr(err) {
+			err = nil // the step navigated away mid-call, like a click on a link
+		}
+		if err == nil {
+			want = w.afterAction(ctx, before)
+			settled, warnings, err = ready(ctx, w, want, o, started, false, warnings)
+		}
+		if err != nil {
+			return nil, fail(err, fmt.Sprintf("step %d (%s)", i+1, a))
+		}
+	}
+	if len(o.Actions) > 0 {
+		// What the capture itself waits for (wait_for, expect_text, the
+		// element) comes after the last step, and isn't that step's fault.
+		if settled, warnings, err = ready(ctx, w, want, o, started, true, warnings); err != nil {
+			return nil, fail(err, "after the steps")
+		}
+	}
+	w.mu.Lock()
+	if w.navFailed != "" {
+		warnings = append(warnings, w.navFailed+"; the image shows the browser's error page")
+	}
+	w.mu.Unlock()
+	return photo(ctx, requested, o, settled, warnings, rawURL == "" || len(o.Actions) > 0)
+}
+
+// photo reads the page state, turns it into warnings and takes the shot.
+// requested is the URL the caller asked for, to tell a sign-in redirect.
+// interacted means the caller acted on the page, so a dialog on it is
+// likely one they opened, not one in their way.
+func photo(ctx context.Context, requested string, o Options, settled settleResult, warnings []string, interacted bool) (*Capture, error) {
+	v := o.Viewport
 	if warnings == nil {
 		warnings = []string{} // JSON reports always carry a list
 	}
@@ -321,9 +507,9 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	if p.Status != nil && *p.Status >= 400 {
 		warnings = append(warnings, fmt.Sprintf("page returned HTTP %d", *p.Status))
 	}
-	if looksLikeLogin(rawURL, p.URL) {
+	if looksLikeLogin(requested, p.URL) {
 		warnings = append(warnings, fmt.Sprintf("redirected to what looks like a login page (%s); pass storage_state or headers, or connect to a logged-in browser", p.URL))
-	} else if p.AuthWall && !isLoginURL(rawURL) {
+	} else if p.AuthWall && !isLoginURL(requested) {
 		warnings = append(warnings, "page shows a sign-in or sign-up screen, not signed-in content; pass storage_state or headers, or connect to a logged-in browser")
 	}
 	if p.Challenge {
@@ -331,7 +517,7 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	} else if p.ErrorPage && (p.Status == nil || *p.Status < 400) {
 		warnings = append(warnings, fmt.Sprintf("page looks like an error page (%q) though it returned a success status", p.Title))
 	}
-	if p.Overlay {
+	if p.Overlay && !interacted {
 		warnings = append(warnings, "a dialog or cookie wall covers the page; dismiss it first, or pass hide with its selector")
 	}
 	if p.Blank {
@@ -441,39 +627,41 @@ func (c *Camera) shoot(ctx context.Context, rawURL string, o Options, started ti
 	}, nil
 }
 
-// load navigates and waits until the page is worth photographing: the
-// document parsed, its load event (or loadWait of trying, so one hung tracker
-// pixel can't block the shot), the network quiet, then the in-page settle
-// checks. A page that navigates on its own meanwhile, such as an SPA bouncing
-// to /login, is followed to its new document, up to three times.
-func (c *Camera) load(ctx context.Context, rawURL string, o Options, started time.Time) (settleResult, []string, error) {
-	const loadWait = 5 * time.Second
-	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: changeTrackerJS}); err != nil {
-		return settleResult{}, nil, err
-	}
-	w := watchPage(ctx)
+// navigate starts loading rawURL in the tab.
+func navigate(ctx context.Context, rawURL string) error {
 	res, err := chromedp.Call(ctx, page.Navigate, page.NavigateParams{URL: rawURL})
 	switch {
 	case err != nil:
-		return settleResult{}, nil, err
+		return err
 	case res.ErrorText != "":
-		return settleResult{}, nil, fmt.Errorf("page load error %s", res.ErrorText)
+		return fmt.Errorf("page load error %s", res.ErrorText)
 	case res.IsDownload:
-		return settleResult{}, nil, errors.New("the URL is a file download, not a page")
+		return errors.New("the URL is a file download, not a page")
 	}
-	var warnings []string
-	stillLoading := false
-	want := 1
+	return nil
+}
+
+// ready waits until the page is worth photographing: the document parsed
+// (want of them since w started watching), its load event (or loadWait of
+// trying, so one hung tracker pixel can't block the shot), the network quiet,
+// then the in-page settle checks; the final ones too when final is set. A
+// page that navigates on its own meanwhile, such as an SPA bouncing to
+// /login, is followed to its new document, up to three times. Warnings are
+// added to warnings.
+func ready(ctx context.Context, w *pageWatch, want int, o Options, started time.Time, final bool, warnings []string) (settleResult, []string, error) {
+	const loadWait = 5 * time.Second
+	stuck := fmt.Sprintf("page still loading after %s (a request never finished); captured anyway", loadWait)
+	stillLoading := slices.Contains(warnings, stuck)
 	for attempt := 0; ; attempt++ {
 		if !w.wait(ctx, 0, func() bool { return w.docs >= want }) {
 			if ctx.Err() != nil {
-				return settleResult{}, nil, ctx.Err()
+				return settleResult{}, warnings, ctx.Err()
 			}
 		}
 		gen := w.snapshot()
 		if !w.wait(ctx, loadWait, func() bool { return w.loads >= w.docs }) && ctx.Err() == nil && !stillLoading {
 			stillLoading = true
-			warnings = append(warnings, fmt.Sprintf("page still loading after %s (a request never finished); captured anyway", loadWait))
+			warnings = append(warnings, stuck)
 		}
 		// A stuck request already cost loadWait; don't wait the full idle cap on it too.
 		idleCap := 2 * time.Second
@@ -481,29 +669,30 @@ func (c *Camera) load(ctx context.Context, rawURL string, o Options, started tim
 			idleCap = time.Second
 		}
 		w.waitIdle(ctx, 300*time.Millisecond, idleCap)
-		settled, err := c.settle(ctx, o, started)
+		settled, err := settle(ctx, o, started, final)
 		if err == nil {
 			return settled, warnings, nil
 		}
 		if !isNavErr(err) {
-			return settleResult{}, nil, err
+			return settleResult{}, warnings, err
 		}
 		if attempt == 2 {
-			return settleResult{}, nil, errors.New("the page kept navigating during capture")
+			return settleResult{}, warnings, errors.New("the page kept navigating during capture")
 		}
 		want = gen + 1
 	}
 }
 
-// settle runs the in-page waits for the capture mode.
-func (c *Camera) settle(ctx context.Context, o Options, started time.Time) (settleResult, error) {
+// settle runs the in-page waits: the page's own work, then, when final, the
+// ones the capture mode and options ask for.
+func settle(ctx context.Context, o Options, started time.Time, final bool) (settleResult, error) {
 	// Leave half a second so a selector wait fails with its own message, not a timeout.
 	budget := func() int64 {
 		left := o.Timeout - time.Since(started) - 500*time.Millisecond
 		return max(left.Milliseconds(), 0)
 	}
 	settled, err := eval[settleResult](ctx, fmt.Sprintf("(%s)(false)", settleJS))
-	if err != nil {
+	if err != nil || !final {
 		return settled, err
 	}
 	endless := false
@@ -576,16 +765,78 @@ type pageWatch struct {
 	docs, loads int
 	inflight    map[network.RequestID]struct{}
 	lastNet     time.Time
+	// Main-frame document requests: navigations started, and those in flight.
+	navs        int
+	navInflight map[network.RequestID]string // URL
+	navFailed   string                       // the last navigation that failed, and why
+	commits     int                          // main-frame documents committed
+}
+
+// pending names a navigation still loading, if any.
+func (w *pageWatch) pending() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, u := range w.navInflight {
+		return u
+	}
+	return ""
+}
+
+// watchCounts is where a pageWatch stood before a step.
+type watchCounts struct{ docs, navs, commits int }
+
+func (w *pageWatch) counts() watchCounts {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return watchCounts{w.docs, w.navs, w.commits}
+}
+
+// afterAction gives a step a moment to start a navigation (a link, a form
+// post). If one started, it waits until the new document commits or the
+// request ends without one (a download, a 204). It returns how many
+// documents ready should wait for.
+func (w *pageWatch) afterAction(ctx context.Context, before watchCounts) int {
+	w.wait(ctx, 50*time.Millisecond, func() bool { return w.navs > before.navs || w.commits > before.commits })
+	w.mu.Lock()
+	navigating := w.navs > before.navs
+	w.mu.Unlock()
+	if navigating {
+		w.wait(ctx, 0, func() bool { return w.commits > before.commits || len(w.navInflight) == 0 })
+		// A response can end a moment before its document commits.
+		w.wait(ctx, 300*time.Millisecond, func() bool { return w.commits > before.commits })
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.commits > before.commits {
+		return before.docs + 1
+	}
+	return w.docs
 }
 
 func watchPage(ctx context.Context) *pageWatch {
-	w := &pageWatch{changed: make(chan struct{}), inflight: map[network.RequestID]struct{}{}, lastNet: time.Now()}
+	w := &pageWatch{changed: make(chan struct{}), inflight: map[network.RequestID]struct{}{}, navInflight: map[network.RequestID]string{}, lastNet: time.Now()}
+	// A tab's main frame has the tab's own ID.
+	var main cdp.FrameID
+	if c := chromedp.FromContext(ctx); c != nil && c.Target != nil {
+		main = cdp.FrameID(c.Target.TargetID)
+	}
 	// Subscribe before navigating so no event is missed.
 	dcl := chromedp.Events(ctx, page.DomContentEventFired)
 	load := chromedp.Events(ctx, page.LoadEventFired)
 	sent := chromedp.Events(ctx, network.RequestWillBeSent)
 	done := chromedp.Events(ctx, network.LoadingFinished)
 	failed := chromedp.Events(ctx, network.LoadingFailed)
+	committed := chromedp.Events(ctx, page.FrameNavigated)
+	go func() {
+		for ev, err := range committed {
+			if err != nil {
+				return
+			}
+			if ev.Frame != nil && ev.Frame.ParentID == "" {
+				w.update(func() { w.commits++ })
+			}
+		}
+	}()
 	go func() {
 		for _, err := range dcl {
 			if err != nil {
@@ -607,7 +858,21 @@ func watchPage(ctx context.Context) *pageWatch {
 			if err != nil {
 				return
 			}
-			w.update(func() { w.inflight[ev.RequestID] = struct{}{}; w.lastNet = time.Now() })
+			// data: URLs never touch the network, and Chrome doesn't always say
+			// they finished (a date input's own icon), which would hold every idle wait.
+			if strings.HasPrefix(ev.Request.URL, "data:") {
+				continue
+			}
+			w.update(func() {
+				w.inflight[ev.RequestID] = struct{}{}
+				w.lastNet = time.Now()
+				if ev.Type == network.ResourceTypeDocument && ev.FrameID == main {
+					if _, redirect := w.navInflight[ev.RequestID]; !redirect {
+						w.navs++
+					}
+					w.navInflight[ev.RequestID] = ev.Request.URL
+				}
+			})
 		}
 	}()
 	go func() {
@@ -615,7 +880,7 @@ func watchPage(ctx context.Context) *pageWatch {
 			if err != nil {
 				return
 			}
-			w.update(func() { delete(w.inflight, ev.RequestID); w.lastNet = time.Now() })
+			w.update(func() { delete(w.inflight, ev.RequestID); delete(w.navInflight, ev.RequestID); w.lastNet = time.Now() })
 		}
 	}()
 	go func() {
@@ -623,7 +888,15 @@ func watchPage(ctx context.Context) *pageWatch {
 			if err != nil {
 				return
 			}
-			w.update(func() { delete(w.inflight, ev.RequestID); w.lastNet = time.Now() })
+			w.update(func() {
+				// ERR_ABORTED is a download or a 204: the page just stays.
+				if u, ok := w.navInflight[ev.RequestID]; ok && !ev.Canceled && ev.ErrorText != "net::ERR_ABORTED" {
+					w.navFailed = fmt.Sprintf("loading %s failed (%s)", u, ev.ErrorText)
+				}
+				delete(w.inflight, ev.RequestID)
+				delete(w.navInflight, ev.RequestID)
+				w.lastNet = time.Now()
+			})
 		}
 	}()
 	return w

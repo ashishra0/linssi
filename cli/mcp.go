@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ashishra0/linssi"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -20,13 +21,17 @@ import (
 // (~1.15 MP, ~1,600 tokens). Other clients have similar caps.
 const defaultMaxPixels = 1_150_000
 
-const instructions = "Linssi is a camera for agents. Call capture for one page or element at a time. " +
-	"It returns the image inline (tall full pages come back as top-to-bottom tiles) and writes a file only when output is set. " +
+const instructions = "Linssi is a camera for agents: it loads a page in a real browser, waits until it has finished loading, and returns a screenshot plus warnings about anything wrong. " +
+	"Call capture for one page or element at a time. It returns the image inline (tall full pages come back as top-to-bottom tiles) and writes a file only when output is set. " +
+	"To get a page into a state first (a modal open, a form filled, a tab chosen), pass actions: click, type, press, hover, scroll, select, wait. Target elements by their visible text when you can; it is what you see in the screenshot. " +
+	"To work step by step, pass the same session name on each call: the tab stays open, and a call without url carries on from the page the last call left. " +
 	"Read the warnings: a login redirect means pass storage_state or headers, start the server with --connect, or ask the user to run linssi login SITE once."
 
 // CaptureInput is the capture tool's argument schema.
 type CaptureInput struct {
-	URL              string            `json:"url" jsonschema:"URL to capture. Bare localhost and loopback hosts use http, other bare hosts use https."`
+	URL              string            `json:"url,omitempty" jsonschema:"URL to load. Bare localhost and loopback hosts use http, other bare hosts use https. Leave out to carry on in a session's current page."`
+	Actions          []linssi.Action   `json:"actions,omitempty" jsonschema:"steps to run in order after the page loads, before the shot; the page settles after each. Examples: {do:click,text:Sign up}, {do:type,selector:#email,value:a@b.co}, {do:press,value:Enter}, {do:wait,text:Welcome}"`
+	Session          string            `json:"session,omitempty" jsonschema:"keep the tab open under this name; later calls with the same session reuse it, and without url they carry on from its current page. Idle sessions close after 15 minutes."`
 	Selector         string            `json:"selector,omitempty" jsonschema:"capture the first element matching this CSS selector"`
 	Padding          *int              `json:"padding,omitempty" jsonschema:"CSS-pixel padding around the selected element"`
 	FullPage         bool              `json:"full_page,omitempty" jsonschema:"capture the full page height; conflicts with selector"`
@@ -49,8 +54,17 @@ type CaptureInput struct {
 
 // Prepare validates the input and turns it into a URL and capture options.
 func (in CaptureInput) Prepare() (string, linssi.Options, error) {
-	u, err := linssi.NormalizeURL(in.URL)
-	if err != nil {
+	var u string
+	var err error
+	switch {
+	case in.URL != "":
+		if u, err = linssi.NormalizeURL(in.URL); err != nil {
+			return "", linssi.Options{}, err
+		}
+	case strings.TrimSpace(in.Session) == "":
+		return "", linssi.Options{}, errors.New("url is required, unless you carry on in a session")
+	}
+	if err := linssi.CheckActions(in.Actions); err != nil {
 		return "", linssi.Options{}, err
 	}
 	sel := strings.TrimSpace(in.Selector)
@@ -96,6 +110,7 @@ func (in CaptureInput) Prepare() (string, linssi.Options, error) {
 		ExpectText: strings.TrimSpace(in.ExpectText),
 		Timeout:    time.Duration(timeout) * time.Second, MaxPixels: maxPixels,
 		Freeze: in.FreezeAnimations, Hide: in.Hide, Mask: in.Mask, Headers: in.Headers,
+		Actions: in.Actions,
 	}
 	switch {
 	case sel != "":
@@ -114,8 +129,12 @@ func (in CaptureInput) Prepare() (string, linssi.Options, error) {
 	return u, o, nil
 }
 
-// Cameras keeps one warm browser for the server's lifetime and replaces it
-// if it dies. At most 4 captures run at once.
+// Session limits: tabs kept open by name for agents working step by step.
+const (
+	maxSessions = 8
+	sessionIdle = 15 * time.Minute
+)
+
 // Cameras keeps one warm browser for the MCP server's lifetime, replaces it
 // if it dies, and runs at most 4 captures at once. Extensions take captures
 // through Shoot.
@@ -124,6 +143,14 @@ type Cameras struct {
 	mu              sync.Mutex
 	cam             *linssi.Camera
 	slots           chan struct{}
+	sessions        map[string]*session
+}
+
+type session struct {
+	tab  *linssi.Tab
+	cam  *linssi.Camera
+	used time.Time
+	busy int // captures running in it; never closed while busy
 }
 
 func (p *Cameras) get() (*linssi.Camera, error) {
@@ -150,6 +177,10 @@ func (p *Cameras) get() (*linssi.Camera, error) {
 func (p *Cameras) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for name, s := range p.sessions {
+		s.tab.Close()
+		delete(p.sessions, name)
+	}
 	if p.cam != nil {
 		p.cam.Close()
 		p.cam = nil
@@ -158,6 +189,13 @@ func (p *Cameras) close() {
 
 // Shoot captures url with o on the shared browser, waiting for a free slot.
 func (p *Cameras) Shoot(ctx context.Context, url string, o linssi.Options) (*linssi.Capture, error) {
+	return p.ShootIn(ctx, "", url, o)
+}
+
+// ShootIn is Shoot in the named session's tab, opening it if needed. With
+// no url it carries on from the page the session shows. An empty name means
+// a fresh tab, closed afterwards.
+func (p *Cameras) ShootIn(ctx context.Context, name, url string, o linssi.Options) (*linssi.Capture, error) {
 	select {
 	case p.slots <- struct{}{}:
 		defer func() { <-p.slots }()
@@ -168,7 +206,77 @@ func (p *Cameras) Shoot(ctx context.Context, url string, o linssi.Options) (*lin
 	if err != nil {
 		return nil, err
 	}
-	return cam.Capture(ctx, url, o)
+	if name == "" {
+		return cam.Capture(ctx, url, o)
+	}
+	s, err := p.session(cam, name, url == "")
+	if err != nil {
+		return nil, err
+	}
+	shot, err := s.tab.Capture(ctx, url, o)
+	// A page stuck in a script or crashed stays that way; drop the session
+	// so the next call with a url starts over instead of timing out again.
+	dead := err != nil && ctx.Err() == nil && !s.tab.Responsive()
+	p.mu.Lock()
+	s.busy--
+	s.used = time.Now()
+	if dead && p.sessions[name] == s && s.busy == 0 {
+		s.tab.Close()
+		delete(p.sessions, name)
+	}
+	p.mu.Unlock()
+	if dead {
+		err = fmt.Errorf("%w; the session's page stopped responding (stuck in a script, or crashed), so session %q was closed: pass url to start it again", err, name)
+	}
+	return shot, err
+}
+
+// session returns the named session, marked busy, opening its tab when
+// needed. It closes sessions idle too long, and the least recently used
+// past maxSessions.
+func (p *Cameras) session(cam *linssi.Camera, name string, mustExist bool) (*session, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessions == nil {
+		p.sessions = map[string]*session{}
+	}
+	now := time.Now()
+	for n, s := range p.sessions {
+		if s.busy == 0 && (now.Sub(s.used) > sessionIdle || s.cam != cam || !s.tab.Alive()) {
+			s.tab.Close()
+			delete(p.sessions, n)
+		}
+	}
+	if s, ok := p.sessions[name]; ok {
+		if s.cam != cam {
+			return nil, fmt.Errorf("session %q was lost when the browser restarted; pass url to start it again", name)
+		}
+		s.used, s.busy = now, s.busy+1
+		return s, nil
+	}
+	if mustExist {
+		return nil, fmt.Errorf("no session %q (it was never opened, sat idle over %s, or the browser restarted); pass url to start it", name, sessionIdle)
+	}
+	if len(p.sessions) >= maxSessions {
+		oldest := ""
+		for n, s := range p.sessions {
+			if s.busy == 0 && (oldest == "" || s.used.Before(p.sessions[oldest].used)) {
+				oldest = n
+			}
+		}
+		if oldest == "" {
+			return nil, fmt.Errorf("all %d sessions are busy; wait for one to finish", maxSessions)
+		}
+		p.sessions[oldest].tab.Close()
+		delete(p.sessions, oldest)
+	}
+	tab, err := cam.Open()
+	if err != nil {
+		return nil, err
+	}
+	s := &session{tab: tab, cam: cam, used: now, busy: 1}
+	p.sessions[name] = s
+	return s, nil
 }
 
 func (p *Cameras) capture(ctx context.Context, in CaptureInput) (*mcp.CallToolResult, any, error) {
@@ -180,7 +288,7 @@ func (p *Cameras) capture(ctx context.Context, in CaptureInput) (*mcp.CallToolRe
 	if err != nil {
 		return toolError(ErrorReport(u, in.Output, o, err)), nil, nil
 	}
-	shot, err := p.Shoot(ctx, u, o)
+	shot, err := p.ShootIn(ctx, strings.TrimSpace(in.Session), u, o)
 	if err == nil {
 		markExpired(site, shot)
 	}
@@ -191,7 +299,17 @@ func (p *Cameras) capture(ctx context.Context, in CaptureInput) (*mcp.CallToolRe
 		err = WriteImages(in.Output, shot.Images)
 	}
 	if err != nil {
-		return toolError(ErrorReport(u, in.Output, o, err)), nil, nil
+		res := toolError(ErrorReport(u, in.Output, o, err))
+		// A failed step comes with a picture of where it stopped.
+		var step *linssi.StepError
+		if errors.As(err, &step) && step.Shot != nil && len(step.Shot.Images) > 0 {
+			text := err.Error() + "\nThe image shows the page when the step failed. Final URL: " + step.Shot.Page.FinalURL
+			for _, w := range step.Shot.Page.Warnings {
+				text += "\nWarning: " + w
+			}
+			res.Content = []mcp.Content{&mcp.ImageContent{Data: step.Shot.Images[0], MIMEType: mimeFor(o.Format)}, &mcp.TextContent{Text: text}}
+		}
+		return res, nil, nil
 	}
 
 	report := SuccessReport(u, in.Output, o, shot)
@@ -219,6 +337,17 @@ func (p *Cameras) capture(ctx context.Context, in CaptureInput) (*mcp.CallToolRe
 	return &mcp.CallToolResult{Content: content, StructuredContent: report}, nil, nil
 }
 
+// captureSchema is CaptureInput's schema, with the step kinds listed so
+// clients can check them and models see the choices.
+func captureSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[CaptureInput](nil)
+	if err != nil {
+		panic(err)
+	}
+	s.Properties["actions"].Items.Properties["do"].Enum = []any{"click", "type", "press", "hover", "scroll", "select", "wait"}
+	return s
+}
+
 func toolError(r Report) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		IsError:           true,
@@ -230,10 +359,12 @@ func toolError(r Report) *mcp.CallToolResult {
 func newServer(pool *Cameras, ext Extension) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: Version}, &mcp.ServerOptions{Instructions: instructions})
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "capture",
-		Description: "Capture one trustworthy image of a live page or its first matching element. " +
-			"Returns the image inline plus final URL, HTTP status and warnings (login redirect, blank page, " +
-			"console errors, unsettled content) so you can judge the shot without guessing.",
+		Name:        "capture",
+		InputSchema: captureSchema(),
+		Description: "Load a page in a real browser, optionally click, type and press keys on it, and return a trustworthy screenshot of the page or one element. " +
+			"Waits for the page to finish loading (and to settle after every action) before the shot. Returns the image inline plus final URL, HTTP status " +
+			"and warnings (login redirect, blank page, console errors, unsettled content, ambiguous targets) so you can judge the shot without guessing. " +
+			"Use session to keep a tab open across calls and work step by step.",
 		Annotations: &mcp.ToolAnnotations{Title: "Capture a web page", ReadOnlyHint: false, OpenWorldHint: ptr(true)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in CaptureInput) (*mcp.CallToolResult, any, error) {
 		return pool.capture(ctx, in)
