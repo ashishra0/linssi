@@ -30,6 +30,7 @@ body{font:16px sans-serif;margin:0;padding:20px}
 <div contenteditable="true" id="notes" aria-label="Notes">draft</div>
 <button type="submit">Save</button></form>
 <my-widget></my-widget>
+<button>Manage seats</button><label>Seats <select onchange="out('seats=' + this.value)"><option>5</option><option>10</option></select></label>
 <input id="ro" readonly value="fixed"><input id="num" type="number" value="5">
 <button id="x" aria-label="Dismiss" onclick="out('dismissed')"><span style="display:none">Dismiss</span> X</button>
 <details><summary>More</summary><p id="folded">Folded text</p></details>
@@ -120,6 +121,7 @@ func TestBrowserActions(t *testing.T) {
 	if hasWarning(shot, "match") {
 		t.Errorf("exact match should win quietly: %q", shot.Page.Warnings)
 	}
+	run("a label beats a button mentioning its words", []Action{{Do: "select", Text: "Seats", Value: "10"}}, "seats=10")
 	run("label with a hidden copy of its text", []Action{{Do: "click", Text: "Dismiss"}}, "dismissed")
 	shot = run("rejected text is noted", []Action{{Do: "type", Selector: "#num", Value: "abc"}}, "")
 	if !hasWarning(shot, `the field shows ""`) {
