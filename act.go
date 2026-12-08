@@ -380,6 +380,8 @@ func locateJS(selector, text, purpose string, ms int64) string {
   const names = el => {
     const n = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title'), el.getAttribute('alt')];
     if (el.matches('input[type=button], input[type=submit], input[type=reset]')) n.push(el.value);
+    // A label's own words, without the text of the control inside it (a select's options).
+    if (el.matches('label') && el.control && el.contains(el.control)) n.push(el.textContent.replace(el.control.textContent, ''));
     return n.filter(Boolean).map(norm);
   };
   let partialOnly = false;
@@ -425,7 +427,10 @@ func locateJS(selector, text, purpose string, ms int64) string {
   };
   let why = 'no visible element matches ' + what;
   for (;;) {
-    const found = (selector ? bySelector() : byText()).map(resolve).filter((el, i, a) => a.indexOf(el) === i);
+    let found = (selector ? bySelector() : byText()).map(resolve).filter((el, i, a) => a.indexOf(el) === i);
+    // Typing or choosing wants a field: a match that is one beats a button that merely mentions the words.
+    const fits = el => purpose === 'select' ? el.matches('select') : purpose === 'field' ? isField(el) : true;
+    found = [...found.filter(fits), ...found.filter(el => !fits(el))];
     const el = found[0];
     if (el) {
       if (purpose === 'field' && !isField(el)) {

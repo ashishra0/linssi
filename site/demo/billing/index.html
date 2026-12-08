@@ -37,6 +37,17 @@
   .usage h2 { font-size: 16px; font-weight: 600; }
   .bars div { display: grid; grid-template-columns: 120px 1fr; align-items: center; gap: 12px; margin-top: 14px; font-size: 13px; color: #555; }
   .bars i { display: block; height: 10px; background: #2f6df6; border-radius: 99px; }
+  dialog { margin: auto; border: 0; border-radius: 14px; padding: 28px; width: 440px; box-shadow: 0 24px 60px rgba(0,0,0,.18); font: inherit; color: inherit; }
+  dialog::backdrop { background: rgba(20,20,20,.35); }
+  dialog h2 { font-size: 18px; font-weight: 600; }
+  dialog .plans { display: grid; gap: 10px; margin-top: 18px; }
+  dialog .plans label { display: flex; justify-content: space-between; border: 1px solid #e6e6e3; border-radius: 10px; padding: 12px 14px; }
+  dialog .plans label:has(input:checked) { border-color: #2f6df6; background: #f3f7ff; }
+  dialog .plans input { margin-right: 8px; }
+  dialog .field { display: grid; gap: 6px; margin-top: 16px; font-size: 13px; color: #555; }
+  dialog .field input, dialog .field select { font: 15px "Inter Tight", sans-serif; padding: 9px 12px; border: 1px solid #ddd; border-radius: 8px; }
+  dialog .total { margin-top: 18px; font-size: 14px; color: #555; }
+  dialog .total b { color: #111; }
 </style>
 </head>
 <body>
@@ -61,7 +72,7 @@
         <div class="label"><span>Builds this month</span><span>1,440 of 2,000</span></div>
         <div class="bar"><i></i></div>
       </div>
-      <div class="actions"><button class="primary">Upgrade</button><button>Manage seats</button></div>
+      <div class="actions"><button class="primary" onclick="upgrade.showModal()">Upgrade</button><button>Manage seats</button></div>
     </section>
     <table>
       <tr><th>Invoice</th><th>Date</th><th>Amount</th><th>Status</th></tr>
@@ -88,5 +99,25 @@
     </section>
   </main>
 </div>
+<dialog id="upgrade" aria-labelledby="upgrade-title">
+  <h2 id="upgrade-title">Upgrade your plan</h2>
+  <p class="sub">Change plans any time; we prorate the difference.</p>
+  <div class="plans">
+    <label><span><input type="radio" name="plan" value="team" checked>Team</span><span>$48 / month</span></label>
+    <label><span><input type="radio" name="plan" value="business">Business</span><span>$96 / month</span></label>
+  </div>
+  <label class="field">Seats<select id="seats"><option>5</option><option>10</option><option>25</option></select></label>
+  <label class="field">Billing email<input id="email" type="email" placeholder="you@company.com"></label>
+  <p class="total">Due today: <b id="due">$0.00</b></p>
+  <div class="actions"><button class="primary">Confirm upgrade</button><button onclick="upgrade.close()">Cancel</button></div>
+</dialog>
+<script>
+  // The due amount follows the plan and seats, so the dialog shows its own state.
+  const due = () => {
+    const per = upgrade.querySelector('input[name=plan]:checked').value === 'business' ? 96 : 48;
+    document.getElementById('due').textContent = '$' + ((per - 48) * (+seats.value / 5)).toFixed(2);
+  };
+  upgrade.addEventListener('change', due);
+</script>
 </body>
 </html>
