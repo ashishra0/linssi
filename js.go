@@ -5,14 +5,26 @@ import (
 	"fmt"
 )
 
+// waitsJS defines sleep and frames for linssi's scripts. They use the timer
+// and frame functions the page had before its own scripts ran (saved by
+// changeTrackerJS), so a page that replaces them can't stall a capture. A
+// frame wait gives up after 100ms: a background tab gets no frames at all.
+const waitsJS = `
+  const sleep = ms => new Promise(r => (window.__linssiSetTimeout ?? setTimeout)(r, ms));
+  const frames = () => new Promise(r => {
+    sleep(100).then(r);
+    const raf = window.__linssiRAF ?? requestAnimationFrame;
+    try { raf(() => raf(r)); } catch {}
+  });
+`
+
 // settleJS waits for what a person would wait for: fonts, then until the page
 // stops working (the DOM quiet for 300ms, no short timer or data request
 // pending, no loading indicator on screen; at most 5s, and at most 2s for DOM
 // churn alone), nearby images (all images when whole is true) and finite
 // entrance animations, each capped at 3s. Infinite animations never finish,
 // so they are skipped. It reports what was still unsettled when the caps ran out.
-const settleJS = `async (whole) => {
-  const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+const settleJS = `async (whole) => {` + waitsJS + `
   // The page's own setTimeout is wrapped by changeTrackerJS; don't count our waits as its work.
   const after = (ms, v) => new Promise(r => (window.__linssiSetTimeout ?? setTimeout)(() => r(v), ms));
   if (document.fonts) await Promise.race([document.fonts.ready, after(3000)]).catch(() => {});
@@ -86,6 +98,14 @@ const changeTrackerJS = `(() => {
   const timers = new Set(), setT = window.setTimeout, clearT = window.clearTimeout;
   window.__linssiTimers = timers;
   window.__linssiSetTimeout = setT.bind(window);
+  window.__linssiRAF = window.requestAnimationFrame.bind(window);
+  // A popup would leave the page behind in a background tab; open it here instead.
+  const open = window.open;
+  window.open = function (url, ...rest) {
+    if (url == null || url === '') return open.call(window, url, ...rest);
+    location.assign(new URL(url, location.href));
+    return null;
+  };
   window.setTimeout = function (fn, ms, ...args) {
     const d = Number(ms) || 0;
     if (typeof fn !== 'function' || d > 2500 || performance.now() > 4000) return setT.call(window, fn, ms, ...args);
@@ -109,12 +129,33 @@ const changeTrackerJS = `(() => {
   };
 })()`
 
+// undoJS defines undo(f), which queues f to run before the next capture in
+// the same tab, and keep(el), which queues putting el's inline style back.
+// Changes linssi makes for one shot (unlocked scrolling, pinned bars, hidden
+// and masked elements) must not show in the next shot of a session.
+const undoJS = `
+  const undo = f => (window.__linssiUndo ??= []).push(f);
+  const keep = el => {
+    if (el.__linssiKept) return;
+    el.__linssiKept = true;
+    const s = el.getAttribute('style');
+    undo(() => { delete el.__linssiKept; delete el.dataset.linssiUnlocked; s === null ? el.removeAttribute('style') : el.setAttribute('style', s); });
+  };
+`
+
+// restoreJS runs the queued undos, newest first.
+const restoreJS = `(() => {
+  const u = window.__linssiUndo ?? [];
+  window.__linssiUndo = [];
+  for (const f of u.reverse()) { try { f(); } catch {} }
+})()`
+
 // unlockScrollJS handles pages that lock html/body to the screen and scroll
 // inside one big element instead (Webflow and app-shell layouts): when the
 // document can't scroll but such an element can, it lets that element and its
 // ancestors grow to their content, so the document gets the page's full
 // height. It reports whether it changed anything.
-const unlockScrollJS = `(() => {
+const unlockScrollJS = `(() => {` + undoJS + `
   const d = document.documentElement, b = document.body;
   if (!b || (document.scrollingElement ?? d).scrollHeight > innerHeight + 1) return false;
   let el = null;
@@ -125,8 +166,11 @@ const unlockScrollJS = `(() => {
     if (!el || e.scrollHeight > el.scrollHeight) el = e;
   }
   if (!el) return false;
+  const top = el.scrollTop;
+  undo(() => { el.scrollTop = top; });
   el.scrollTop = 0;
   for (let e = el; e; e = e.parentElement) {
+    keep(e);
     e.dataset.linssiUnlocked = ''; // inkBottomJS ignores these stretched backgrounds
     const pos = getComputedStyle(e).position;
     e.style.setProperty('height', 'auto', 'important');
@@ -144,17 +188,19 @@ const unlockScrollJS = `(() => {
 // scrollJS walks down the page one screen at a time so lazy content loads,
 // for at most 5s, then returns to the top. It reports whether the page was
 // still growing (an endless feed).
-const scrollJS = `(async () => {
+const scrollJS = `(async () => {` + waitsJS + undoJS + `
+  const x0 = scrollX, y0 = scrollY;
+  undo(() => scrollTo(x0, y0));
   const height = () => Math.max(document.body?.scrollHeight ?? 0, document.documentElement.scrollHeight);
   let y = 0;
   for (const end = performance.now() + 5000; y < height() && performance.now() < end; y += Math.max(innerHeight, 200)) {
     scrollTo(0, y);
-    await new Promise(r => setTimeout(r, 50));
+    await sleep(50);
   }
   const endless = y < height();
   scrollTo(0, 0);
-  await new Promise(r => setTimeout(r, 150));
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  await sleep(150);
+  await frames();
   return endless;
 })()`
 
@@ -226,7 +272,7 @@ const deepQueryJS = `const deepQuery = (sel, root = document) => {
 
 // waitForJS polls until selector matches, then optionally centers it on screen.
 func waitForJS(selector string, budgetMS int64, scroll bool) string {
-	return fmt.Sprintf(`(async () => {
+	return fmt.Sprintf(`(async () => {`+waitsJS+`
   const selector = %s, deadline = Date.now() + %d;
   `+deepQueryJS+`
   const find = () => {
@@ -236,11 +282,11 @@ func waitForJS(selector string, budgetMS int64, scroll bool) string {
   let el;
   while (!(el = find())) {
     if (Date.now() > deadline) throw new Error('selector never appeared: ' + selector);
-    await new Promise(r => setTimeout(r, 100));
+    await sleep(100);
   }
   if (%t) {
     el.scrollIntoView({ block: 'center', inline: 'center' });
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await frames();
   }
 })()`, quote(selector), budgetMS, scroll)
 }
@@ -248,12 +294,12 @@ func waitForJS(selector string, budgetMS int64, scroll bool) string {
 // expectTextJS polls until the page's visible text contains text, ignoring
 // case and runs of whitespace, or fails when the budget runs out.
 func expectTextJS(text string, budgetMS int64) string {
-	return fmt.Sprintf(`(async () => {
+	return fmt.Sprintf(`(async () => {`+waitsJS+`
   const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
   const want = norm(%s), deadline = Date.now() + %d;
   while (!norm(document.body?.innerText ?? '').includes(want)) {
     if (Date.now() > deadline) throw new Error('expected text never appeared: ' + %s);
-    await new Promise(r => setTimeout(r, 100));
+    await sleep(100);
   }
 })()`, quote(text), budgetMS, quote(quote(text)))
 }
@@ -269,6 +315,7 @@ func boundsJS(selector string) string {
   if (!el) throw new Error('selector disappeared: ' + selector);
   const r = el.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) throw new Error('element has no rendered size: ' + selector);
+  if (el.checkVisibility && !el.checkVisibility()) throw new Error('element is hidden (display: none, or inside a closed <details>): ' + selector);
   const d = document.documentElement, b = document.body;
   return {
     X: r.left + scrollX, Y: r.top + scrollY, W: r.width, H: r.height,
@@ -284,7 +331,7 @@ func boundsJS(selector string) string {
 func stabilizeJS(freeze bool, hide, mask []string) string {
 	h, _ := json.Marshal(append([]string{}, hide...))
 	m, _ := json.Marshal(append([]string{}, mask...))
-	return fmt.Sprintf(`(async () => {
+	return fmt.Sprintf(`(async () => {`+waitsJS+undoJS+`
   const freeze = %t, hide = %s, mask = %s;
   for (const s of [...hide, ...mask]) {
     try { document.querySelectorAll(s); }
@@ -295,11 +342,13 @@ func stabilizeJS(freeze bool, hide, mask []string) string {
     css += '*,*::before,*::after{animation-play-state:paused!important;transition:none!important;caret-color:transparent!important;scroll-behavior:auto!important}';
     for (const a of document.getAnimations()) {
       try {
-        if (a.effect.getComputedTiming().iterations === Infinity) { a.pause(); a.currentTime = 0; }
+        if (a.effect.getComputedTiming().iterations === Infinity) { a.pause(); a.currentTime = 0; undo(() => a.play()); }
         else a.finish();
       } catch {}
     }
-    for (const v of document.querySelectorAll('video')) { try { v.pause(); v.currentTime = 0; } catch {} }
+    for (const v of document.querySelectorAll('video')) {
+      try { if (!v.paused) undo(() => v.play().catch(() => {})); v.pause(); v.currentTime = 0; } catch {}
+    }
   }
   // :is() keeps a comma list like ".a, .b" together as one selector.
   for (const s of hide) css += ':is(' + s + '){visibility:hidden!important}';
@@ -307,7 +356,8 @@ func stabilizeJS(freeze bool, hide, mask []string) string {
   const style = document.createElement('style');
   style.textContent = css;
   document.documentElement.appendChild(style);
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  undo(() => style.remove());
+  await frames();
 })()`, freeze, h, m)
 }
 
@@ -315,7 +365,7 @@ func stabilizeJS(freeze bool, hide, mask []string) string {
 // the screen (a cookie banner, a chat button, a tab bar) would paint at the
 // bottom of the first screen, over the middle of the page; this moves it to
 // the bottom of the page, where someone scrolling to the end sees it.
-const pinBottomJS = `(() => {
+const pinBottomJS = `(() => {` + undoJS + `
   const docH = (document.scrollingElement ?? document.documentElement).scrollHeight;
   const bars = [...document.querySelectorAll('body *')].filter(el => {
     if (getComputedStyle(el).position !== 'fixed') return false;
@@ -324,6 +374,7 @@ const pinBottomJS = `(() => {
   });
   for (const el of bars) {
     const want = docH - innerHeight + el.getBoundingClientRect().top;
+    keep(el);
     el.style.setProperty('position', 'absolute', 'important');
     el.style.setProperty('bottom', 'auto', 'important');
     el.style.setProperty('top', '0px', 'important');

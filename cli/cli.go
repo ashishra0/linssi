@@ -132,6 +132,7 @@ type cliArgs struct {
 	freeze     bool
 	hide, mask stringList
 	json       bool
+	actions    []linssi.Action
 	set        map[string]bool
 }
 
@@ -164,6 +165,40 @@ func parseArgs(args []string, stderr io.Writer) (*cliArgs, error) {
 	fs.Var(&a.hide, "hide", "hide elements matching a CSS selector (repeatable)")
 	fs.Var(&a.mask, "mask", "cover elements matching a CSS selector with gray (repeatable)")
 	fs.BoolVar(&a.json, "json", false, "print one JSON object per finished capture")
+	// Steps run in the order given, so each flag appends to one list.
+	step := func(name, usage string, f func(string) (linssi.Action, error)) {
+		fs.Func(name, usage, func(v string) error {
+			act, err := f(v)
+			a.actions = append(a.actions, act)
+			return err
+		})
+	}
+	target := func(do string) func(string) (linssi.Action, error) {
+		return func(v string) (linssi.Action, error) {
+			sel, text := linssi.ParseTarget(v)
+			return linssi.Action{Do: do, Selector: sel, Text: text}, nil
+		}
+	}
+	step("click", "step: click an element: a CSS selector, or text=LABEL (repeatable, runs in order)", target("click"))
+	step("hover", "step: move the mouse over an element: a CSS selector or text=LABEL", target("hover"))
+	step("type", "step: type text into the focused element (--click a field first)", func(v string) (linssi.Action, error) {
+		return linssi.Action{Do: "type", Value: v}, nil
+	})
+	step("press", "step: press a key, such as Enter, Escape, Tab or Control+A", func(v string) (linssi.Action, error) {
+		return linssi.Action{Do: "press", Value: v}, nil
+	})
+	step("scroll", "step: scroll by N pixels, or to a CSS selector or text=LABEL", func(v string) (linssi.Action, error) {
+		return linssi.ParseScroll(v), nil
+	})
+	step("step", `step as JSON, for anything else: '{"do":"select","selector":"#plan","value":"Pro"}'`, func(v string) (linssi.Action, error) {
+		var act linssi.Action
+		dec := json.NewDecoder(strings.NewReader(v))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&act); err != nil {
+			return act, fmt.Errorf("invalid step JSON: %w", err)
+		}
+		return act, nil
+	})
 	showVersion := fs.Bool("version", false, "print the version")
 
 	// Allow flags after URLs: parse, take one positional, repeat.
@@ -208,6 +243,9 @@ func parseArgs(args []string, stderr io.Writer) (*cliArgs, error) {
 		return nil, usageErrorf("--timeout must be greater than zero")
 	}
 	if _, err := linssi.ParseViewport(a.size, a.scale); err != nil {
+		return nil, usageError{err}
+	}
+	if err := linssi.CheckActions(a.actions); err != nil {
 		return nil, usageError{err}
 	}
 	return a, nil
@@ -316,6 +354,7 @@ func run(ctx context.Context, a *cliArgs) (int, error) {
 		Wait: time.Duration(a.wait) * time.Millisecond, WaitFor: a.waitFor, ExpectText: a.expectText,
 		Timeout: time.Duration(max(a.timeout, 1)) * time.Second, Format: format,
 		MaxPixels: a.maxPixels, Freeze: a.freeze, Hide: a.hide, Mask: a.mask, Headers: a.headers,
+		Actions: a.actions,
 	}
 	switch {
 	case a.selector != "":
