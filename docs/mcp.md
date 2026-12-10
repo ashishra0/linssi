@@ -11,7 +11,7 @@ Linssi's MCP server, `linssi mcp`, has one tool: `capture`. This page covers eve
 
 ## Connect
 
-The server is `linssi mcp`, over stdio.
+The server is `linssi mcp`, over stdio. With Node.js 18 or later you can skip installing linssi and run it from npm: use `npx -y linssi mcp` wherever this page says `linssi mcp` (in JSON configs, `"command": "npx", "args": ["-y", "linssi", "mcp"]`).
 
 **Claude Code**
 

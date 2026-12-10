@@ -1,0 +1,13 @@
+{
+  "name": "linssi",
+  "version": "0.0.0",
+  "description": "Eyes and hands for coding agents: an MCP server that clicks, types and returns screenshots you can trust.",
+  "keywords": ["mcp", "mcp-server", "screenshot", "browser", "agent", "claude", "playwright-alternative"],
+  "homepage": "https://linssi.app",
+  "repository": { "type": "git", "url": "git+https://github.com/ashishra0/linssi.git" },
+  "license": "MIT",
+  "bin": { "linssi": "bin/linssi.js" },
+  "files": ["bin/linssi.js"],
+  "engines": { "node": ">=18" },
+  "optionalDependencies": {}
+}

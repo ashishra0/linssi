@@ -12,12 +12,15 @@ Linssi can now get a page into the state worth capturing, without Playwright.
 - Sessions start each call clean: headers from an earlier call aren't sent again, and what a shot changed for itself (hide, mask, freeze, full-page layout) is undone. A session whose page hangs or crashes closes and says so.
 - Typing checks its work: a read-only field or no focused field is an error, and a field that rejects or reformats the text is noted.
 - Warning when a navigation fails (DNS error, refused connection), instead of returning the browser's error page as the site.
+- linssi is on npm: `npx -y linssi mcp` runs the MCP server with no separate install, on macOS, Linux and Windows.
+- A Claude plugin in `plugin/` bundles the MCP server with a skill that tells Claude when and how to capture.
 
 ### Fixed
 - A `data:` URL that Chrome never reports finished (a date input's icon, for one) no longer holds every capture of that page for 2 s.
 - A page that replaces `requestAnimationFrame` or `setTimeout`, or a tab in the background, no longer stalls settling until the timeout.
 - Closing a camera twice no longer panics.
 - Element captures of something hidden (inside a closed `<details>`, say) fail with a reason, instead of capturing an unrelated strip of the page.
+- A step targeting a label by its text ("Seats") finds the field it labels, not a button that mentions the same word ("Manage seats").
 
 
 ## v0.3.0

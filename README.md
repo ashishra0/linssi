@@ -49,7 +49,7 @@ claude mcp add linssi -- linssi mcp        # Claude Code
 codex mcp add linssi -- linssi mcp         # Codex
 ```
 
-For Cursor, Windsurf, Claude Desktop, VS Code and other MCP clients, see [Connect](docs/mcp.md#connect). Linssi needs a Chrome-family browser; if you don't have one, `linssi browser --install` downloads Chrome for Testing. It also installs with `go install github.com/ashishra0/linssi/cmd/linssi@latest`.
+With Node.js instead, no install step: `claude mcp add linssi -- npx -y linssi mcp`. For Cursor, Windsurf, Claude Desktop, VS Code and other MCP clients, see [Connect](docs/mcp.md#connect). Linssi needs a Chrome-family browser; if you don't have one, `linssi browser --install` downloads Chrome for Testing. It also installs with `go install github.com/ashishra0/linssi/cmd/linssi@latest`.
 
 Then ask your agent something like:
 

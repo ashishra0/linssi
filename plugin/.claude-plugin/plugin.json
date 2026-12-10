@@ -1,0 +1,11 @@
+{
+  "name": "linssi",
+  "displayName": "Linssi",
+  "version": "0.4.0",
+  "description": "Eyes and hands for your coding agent: open a page in headless Chrome, click and type to the screen you want, and get back a screenshot it can trust, with warnings for sign-in walls, error pages and blank renders.",
+  "author": { "name": "Ashish Rao", "url": "https://github.com/ashishra0" },
+  "homepage": "https://linssi.app",
+  "repository": "https://github.com/ashishra0/linssi",
+  "license": "MIT",
+  "keywords": ["screenshot", "browser", "mcp", "ui", "playwright-alternative"]
+}

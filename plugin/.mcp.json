@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "linssi": {
+      "command": "npx",
+      "args": ["-y", "linssi@0.4.0", "mcp"]
+    }
+  }
+}
